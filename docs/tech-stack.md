@@ -214,7 +214,7 @@ Each app commits an `.env.example`. Real env files are git-ignored (section 15).
 | Server | One Flexible Server, Burstable `B1MS` (1 vCore, 2 GiB RAM), 32 GiB storage, no high availability, same region as the VM |
 | Databases | `khandani_prod`, owned by its own login role `khandani_prod` (`CONNECT` revoked from `PUBLIC`). The admin login is used only for setup |
 | Local | `postgres:18` Docker image from `infra/local/docker-compose.yml` |
-| Connection | Direct on port 5432 with TLS required. The firewall allows only the VM's public IP, plus a temporary admin IP when needed |
+| Connection | Direct on port 5432 with TLS required. The firewall allows only the VM's current outbound address (kept up to date by `pg-firewall-sync` on the VM, section 12), plus a temporary admin IP when needed |
 | Pool size | Max 10 (the server allows about 50 connections) |
 | IDs | UUIDv7, generated in Rust with `uuid` (PostgreSQL 18 also has `uuidv7()`) |
 | Search | PostgreSQL full-text search plus `pg_trgm`. No separate search engine |
@@ -346,7 +346,7 @@ Example: 100 daily users who each open 50 photos make about 150,000 reads and 22
 
 ## 12. Azure infrastructure
 
-Subscription: Azure for Students ($100 credit plus free services for 12 months). Everything sits in one resource group, `rg-khandani`, in **India South Central** (`indiasouthcentral`). Names: `vm-khandani-prod`, `pg-khandani`, `nsg-khandani-prod`, `pip-khandani-prod`, `vnet-khandani`.
+Subscription: Azure for Students ($100 credit plus free services for 12 months). Everything sits in one resource group, `rg-khandani`, in **India South Central** (`indiasouthcentral`). Names: `vm-khandani-prod`, `pg-khandani`, `nsg-khandani-prod`, `vnet-khandani` (subnet `snet-api`).
 
 **Region:** the subscription's policy ("Allowed resource deployment regions") only allows Sweden Central, India South Central, East Asia, Poland Central and Korea Central. India South Central is the closest to our users and offers `B2ats_v2`, PostgreSQL 18 on `B1MS` and Ubuntu 26.04. Create the Azure AI resources in the same region, or the nearest allowed one that offers them.
 
@@ -354,7 +354,7 @@ Subscription: Azure for Students ($100 credit plus free services for 12 months).
 |---|---|---|
 | VM | `Standard_B2ats_v2` (2 vCPU AMD, 1 GiB RAM), Ubuntu Server 26.04 LTS | 750 hours/month of B2ats v2 |
 | OS disk | Premium SSD, **64 GiB (P6)**. Not the 30 GiB default, which is billed | 1 of the 2 free P6 disks |
-| Public IP | One Standard static IP, used for outbound traffic and first-time SSH only | 750 of the 1,500 free IP hours |
+| Outbound internet | No public IP on the VM. Traffic leaves through Azure's default outbound access, whose address belongs to Microsoft and can change. `pg-firewall-sync` (a timer on the VM) moves the PostgreSQL firewall rule to the new address within a minute or two | Free. A Standard public IP would cost about $3.65/month: the free "IP address hours" only cover Basic IPs, which Azure retired in September 2025 |
 | Network security group | No inbound rules after bootstrap (the Tunnel connects outbound) | |
 | PostgreSQL | One Flexible Server `B1MS`, PostgreSQL 18, 32 GiB, no HA, locally redundant backups kept 7 days, holding `khandani_prod` | 750 hours of B1MS, 32 GiB storage, 32 GiB backup |
 | Azure AI Content Safety | Free tier (F0) for image and text moderation | Free tier |
@@ -362,8 +362,9 @@ Subscription: Azure for Students ($100 credit plus free services for 12 months).
 | Azure AI Translator | Text translation | 2 million characters/month |
 | Cost Management | Budget alert at $5 | |
 
-- The free allowance still has room for a second small VM (750 hours of `B1s`, a second P6 disk and 750 IP hours), for example to bring staging back.
-- A few days after creating the resources, check Cost Management to confirm the VM, disk, IP and PostgreSQL show $0.
+- The free allowance still has room for a second small VM (750 hours of `B1s` and a second P6 disk), for example to bring staging back.
+- Default outbound access works on `snet-api` because the subnet was created before Azure made new subnets private by default. A new subnet needs `--default-outbound-access true`. If Microsoft ever turns it off, attach a Standard public IP to the VM's NIC (`infra/azure/README.md`, section 3).
+- A few days after creating the resources, check Cost Management to confirm the VM, disk and PostgreSQL show $0.
 - Quota: `B2ats_v2` counts against "Standard Basv2 Family vCPUs" (10 in the region).
 - Larger sizes are paid from the credit: `B2als_v2` (2 vCPU, 4 GiB) is about $39/month. A resize takes a few minutes and keeps the disk.
 - The free allowances last 12 months from Azure account creation. Outbound data transfer is free up to 15 GB/month.
@@ -524,7 +525,7 @@ Secrets come from each app's git-ignored env file (section 15). Optional: develo
 
 | Item | Covered by | Monthly cost | Until |
 |---|---|---|---|
-| Azure: 1 VM, 1 OS disk, 1 public IP, PostgreSQL server, 15 GB egress | Azure free services | $0 | 12 months after Azure account creation |
+| Azure: 1 VM, 1 OS disk, PostgreSQL server, 15 GB egress | Azure free services | $0 | 12 months after Azure account creation |
 | Azure AI free tiers | Free tiers | $0 | While the subscription is active |
 | Cloudflare DNS, Workers Free, Tunnel, Access, R2 within the free tier | Free plans | $0 | Ongoing |
 | GitHub Actions | Public repository | $0 | Until the repository goes private, then GitHub Pro minutes |

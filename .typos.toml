@@ -14,6 +14,8 @@ mian = "mian"
 matric = "matric"
 # Bachelor of Arts, in the list of degree abbreviations.
 ba = "ba"
+# Azure's prefix for subnet names, as in the VM's subnet `snet-api` (docs/tech-stack.md section 12).
+snet = "snet"
 
 [default.extend-identifiers]
 # Azure VM size name (2 vCPU, 4 GiB), compared in docs/tech-stack.md section 12.

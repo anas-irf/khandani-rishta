@@ -67,8 +67,24 @@ az vm create -g rg-khandani -n vm-khandani-prod -l indiasouthcentral \
 ```
 
 - The 64 GiB Premium SSD is the free P6 size. The 30 GiB default is billed.
+- The public IP is for setup only: a Standard IP costs about $3.65 a month (Azure's free "IP address hours" only cover the retired Basic IPs), so section 7 removes it. After that the VM reaches the internet through Azure's free default outbound access. That needs a subnet created before Azure made new subnets private by default, like `snet-api`, or one created with `--default-outbound-access true`.
 - Allow SSH (22) in the VM's network security group from your own IP only, for the setup in steps 4 and 5.
-- Add the VM's public IP to the PostgreSQL firewall.
+- Add the VM's public IP to the PostgreSQL firewall as the rule `vm-khandani-prod`. Once the IP is gone, `pg-firewall-sync` keeps this rule on the VM's outbound address.
+- Give the VM a managed identity that can only edit PostgreSQL firewall rules, for `pg-firewall-sync`:
+
+  ```sh
+  az vm identity assign -g rg-khandani -n vm-khandani-prod
+  az role definition create --role-definition '{
+    "Name": "Khandani PostgreSQL firewall rule editor",
+    "Description": "Read and write firewall rules on PostgreSQL flexible servers.",
+    "Actions": ["Microsoft.DBforPostgreSQL/flexibleServers/firewallRules/read",
+                "Microsoft.DBforPostgreSQL/flexibleServers/firewallRules/write"],
+    "AssignableScopes": ["/subscriptions/<subscription-id>/resourceGroups/rg-khandani"]}'
+  az role assignment create --assignee-principal-type ServicePrincipal \
+    --assignee-object-id "$(az vm show -g rg-khandani -n vm-khandani-prod --query identity.principalId -o tsv)" \
+    --role "Khandani PostgreSQL firewall rule editor" \
+    --scope "$(az postgres flexible-server show -g rg-khandani -n pg-khandani --query id -o tsv)"
+  ```
 
 ## 4. Cloudflare Tunnel and Access
 
@@ -130,6 +146,21 @@ The web Worker reads one secret at run time, the Clerk secret key of the Product
   journalctl -u pg-backup -n 20 --no-pager
   ```
 
+- Turn on the firewall sync. With the public IP still attached, a run changes nothing and logs nothing:
+
+  ```sh
+  sudo systemctl enable --now pg-firewall-sync.timer
+  journalctl -u pg-firewall-sync -n 20 --no-pager
+  ```
+
+- Remove the public IP (from your machine). Within a minute or two the sync logs the new address and moves the database rule; `https://api.khandanirishta.app/readyz` returns 200 again once it has:
+
+  ```sh
+  az network nic ip-config update -g rg-khandani --nic-name vm-khandani-prodVMNic \
+    -n ipconfigvm-khandani-prod --remove publicIpAddress
+  az network public-ip delete -g rg-khandani -n pip-khandani-prod
+  ```
+
 ## 8. Cost guards and alerts
 
 Everything is meant to cost $0. These guards make a charge, or a free limit about to run out, show up in your email.
@@ -142,6 +173,7 @@ Everything is meant to cost $0. These guards make a charge, or a free limit abou
 | `alert-pg-storage-80` | PostgreSQL storage above 80% of 32 GiB. Auto-grow is off, so at 100% writes fail rather than bill |
 | `alert-pg-backup-storage` | Backup storage above 24 GiB of the free 32 GiB |
 | `alert-vm-egress-daily` | The VM sent more than 450 MB in a day, the pace at which the free 15 GB a month runs out |
+| `alert-pg-firewall-rule-changed` | Activity log alert: a PostgreSQL firewall rule was written. Usually `pg-firewall-sync` following a new outbound address, which should only happen a few times a year |
 | R2 lifecycle rules | All buckets abort unfinished multipart uploads after 1 day (they count as storage); `kr-backups` deletes dumps after 30 days |
 | Usage watch (`.github/workflows/usage-watch.yml`) | Daily. Fails, and GitHub emails you, when R2 storage reaches 8 GB, R2 Class A or B operations reach 80% of the month's free amount (or are on pace to pass it), Workers requests reach 80,000 in a day, or a date in `scripts/ci/usage-watch.mjs` is close. Cloudflare's own usage alerts need a paid plan |
 
@@ -155,3 +187,13 @@ The first 10 Azure metric alert series and 1,000 alert emails a month are free. 
 | Apply an env file change | `sudo systemctl restart khandani-api` |
 | See installed releases | `ls -t /opt/khandani/releases` |
 | Roll back by hand | `/opt/khandani/releases/<id>/bin/deploy.sh <id>` |
+| See firewall sync runs | `journalctl -u pg-firewall-sync -n 50 --no-pager` (a run that changes nothing logs only systemd's start and finish lines) |
+
+If the tunnel is down, SSH is too. Azure Run Command still reaches the VM without internet access, from your machine:
+
+```sh
+az vm run-command invoke -g rg-khandani -n vm-khandani-prod --command-id RunShellScript \
+  --scripts "systemctl status cloudflared pg-firewall-sync --no-pager"
+```
+
+If the VM has lost outbound access altogether (Microsoft retiring default outbound access, for example), create a Standard public IP, attach it to the NIC with `az network nic ip-config update ... --public-ip-address <name>`, and the sync moves the database rule to it.

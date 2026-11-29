@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep the PostgreSQL firewall rule on this VM's outbound address
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

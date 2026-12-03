@@ -185,7 +185,8 @@ The first 10 Azure metric alert series and 1,000 alert emails a month are free. 
 |---|---|
 | Follow API logs | `journalctl -u khandani-api -f` |
 | Apply an env file change | `sudo systemctl restart khandani-api` |
-| See installed releases | `ls -t /opt/khandani/releases` |
+| See installed releases, most recently activated first | `ls -t /opt/khandani/releases` |
+| See which release is live | `readlink -e /opt/khandani/current` |
 | Roll back by hand | `/opt/khandani/releases/<id>/bin/deploy.sh <id>` |
 | See firewall sync runs | `journalctl -u pg-firewall-sync -n 50 --no-pager` (a run that changes nothing logs only systemd's start and finish lines) |
 

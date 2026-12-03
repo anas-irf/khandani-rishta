@@ -9,6 +9,9 @@ release_id="${1:?usage: deploy.sh <release-id>}"
 root=/opt/khandani
 release="${root}/releases/${release_id}"
 ready_url="${READY_URL:-http://127.0.0.1:8080/readyz}"
+# Seconds a release gets to answer /readyz. Start-up connects, migrates and loads reference data,
+# which takes longer when the burstable VM is low on CPU credits.
+ready_timeout="${READY_TIMEOUT:-90}"
 keep_releases=5
 
 if [[ ! -x "${release}/khandani-api" ]]; then
@@ -18,14 +21,23 @@ fi
 
 previous="$(readlink -e "${root}/current" || true)"
 
+# Installs the release's systemd units, points `current` at it and restarts the API. The units
+# travel with each release, so a rollback also puts back the units its release came with. The
+# backup timer is enabled by hand on the production VM only (see infra/azure/README.md).
 activate() {
+  sudo install -m 0644 "$1"/systemd/* /etc/systemd/system/
+  sudo systemctl daemon-reload
+  sudo systemctl enable khandani-api >/dev/null 2>&1
   ln -sfn "$1" "${root}/current.next"
   mv -Tf "${root}/current.next" "${root}/current"
+  # The folder's time now records the activation, which is what pruning sorts by.
+  touch "$1"
   sudo systemctl restart khandani-api
 }
 
 wait_until_ready() {
-  for _ in $(seq 1 30); do
+  local deadline=$((SECONDS + ready_timeout))
+  while ((SECONDS < deadline)); do
     if curl -fsS --max-time 2 "${ready_url}" >/dev/null 2>&1; then
       return 0
     fi
@@ -34,21 +46,17 @@ wait_until_ready() {
   return 1
 }
 
-# Install the systemd units shipped with the release. The backup timer is enabled
-# by hand on the production VM only (see infra/azure/README.md).
-sudo install -m 0644 "${release}"/systemd/* /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable khandani-api >/dev/null 2>&1
-
 activate "${release}"
 
 if wait_until_ready; then
   echo "Release ${release_id} is live"
-  # Keep the newest releases for quick manual rollbacks.
+  # Keep the most recently activated releases for quick manual rollbacks, never the live one.
+  live="$(readlink -e "${root}/current")"
   find "${root}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
     | sort -rn \
     | tail -n +"$((keep_releases + 1))" \
     | cut -d' ' -f2- \
+    | { grep -vxF "${live}" || true; } \
     | xargs -r rm -rf --
   exit 0
 fi
@@ -56,8 +64,19 @@ fi
 echo "Release ${release_id} failed its readiness check" >&2
 sudo journalctl -u khandani-api -n 50 --no-pager >&2 || true
 
-if [[ -n "${previous}" && "${previous}" != "${release}" ]]; then
-  echo "Rolling back to ${previous}" >&2
-  activate "${previous}"
+if [[ -z "${previous}" || "${previous}" == "${release}" ]]; then
+  echo "There is no other release to roll back to: the API is down" >&2
+  exit 1
+fi
+
+# The previous release starts even if this one already migrated, because the API accepts
+# migrations it doesn't know (docs/ci-cd.md, "Database migrations").
+echo "Rolling back to $(basename "${previous}")" >&2
+activate "${previous}"
+if wait_until_ready; then
+  echo "Rolled back: $(basename "${previous}") is live again" >&2
+else
+  echo "Rollback failed: $(basename "${previous}") is not ready either, so the API is down" >&2
+  sudo journalctl -u khandani-api -n 50 --no-pager >&2 || true
 fi
 exit 1

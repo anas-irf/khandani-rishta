@@ -14,7 +14,7 @@ The order in which to build the product, as small tasks. Each task says what to 
 3. **Never invent names.** Table, column, enum value, endpoint, error code, setting key, job kind, event name and screen ID all come from the documents. If something is missing, stop and ask; do not guess.
 4. **One task, one pull request**, on a branch, with tests. Do not commit to `main` directly. Commit messages are imperative with a body that explains why.
 5. **Keep the contract in step.** After changing routes, regenerate `packages/api-contract/openapi.json` and the TypeScript client (commands in the root README). CI fails otherwise.
-6. **Migrations are append-only.** Never edit a merged migration.
+6. **Migrations are append-only.** Never edit a merged migration. Each migration must also keep working with the previous release, because a deploy that fails after migrating rolls back to it: add first, and drop or rename only one release after the code stops using it (`docs/ci-cd.md`, "Database migrations").
 7. **Web and Android stay in parity.** A screen is done on a platform only when it matches 16. Android tasks may trail the matching web task, never lead it.
 8. **Definition of done:** 20 section 11 applies to every task.
 9. **No scope creep.** Features marked "later" anywhere in the documents are not built until section 9 of this document says so.

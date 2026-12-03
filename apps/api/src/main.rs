@@ -39,7 +39,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnection, PgPoolOptions};
+use sqlx::{Connection, PgPool};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -51,6 +52,9 @@ use crate::state::{AppState, Integrations};
 const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// `statement_timeout` for the API's connections (20 section 4).
 const STATEMENT_TIMEOUT: &str = "5s";
+/// `lock_timeout` while migrating: a migration that waits this long for a table lock (behind the
+/// nightly `pg_dump`, for example) fails, and the deploy rolls back, instead of stalling queries.
+const MIGRATION_LOCK_TIMEOUT: &str = "10s";
 
 fn main() -> anyhow::Result<()> {
     // Local development reads `.env`; on the servers systemd provides the environment.
@@ -91,11 +95,45 @@ async fn seed_dev_command(config: Config) -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await
         .context("failed to connect to PostgreSQL")?;
-    sqlx::migrate!("./migrations")
-        .run(&db)
-        .await
-        .context("failed to run database migrations")?;
+    run_migrations(&db).await?;
     seed::run(&config, &db).await
+}
+
+/// Applies the embedded migrations on a connection taken out of the pool, so the app's 5 s
+/// `statement_timeout` (20 section 4) does not cut a migration short and the connection never
+/// goes back to the pool with the migration settings.
+async fn run_migrations(db: &PgPool) -> anyhow::Result<()> {
+    let mut connection = db
+        .acquire()
+        .await
+        .context("failed to connect to PostgreSQL")?
+        .detach();
+    let migrated = migrate(&mut connection).await;
+    // A clean goodbye to the server; failing to say it changes nothing.
+    let _ = connection.close().await;
+    migrated
+}
+
+/// Migrates over `connection`. Migrations this binary does not know are accepted: after a deploy
+/// that migrated and then failed its readiness check, the previous release must still start
+/// against the newer schema. That holds only while every migration keeps working with the
+/// previous release (docs/ci-cd.md, "Database migrations").
+async fn migrate(connection: &mut PgConnection) -> anyhow::Result<()> {
+    sqlx::Executor::execute(&mut *connection, "SET statement_timeout = 0")
+        .await
+        .context("failed to prepare the migration connection")?;
+    sqlx::Executor::execute(
+        &mut *connection,
+        sqlx::AssertSqlSafe(format!("SET lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'")),
+    )
+    .await
+    .context("failed to prepare the migration connection")?;
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator
+        .run(&mut *connection)
+        .await
+        .context("failed to run database migrations")
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
@@ -116,10 +154,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .await
         .context("failed to connect to PostgreSQL")?;
 
-    sqlx::migrate!("./migrations")
-        .run(&db)
-        .await
-        .context("failed to run database migrations")?;
+    run_migrations(&db).await?;
 
     let bind_addr = config.bind_addr;
     let app_env = config.app_env;
@@ -199,4 +234,58 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+
+    use super::migrate;
+
+    /// Records a migration that only a newer release has, as a failed deploy leaves behind.
+    async fn add_unknown_migration(db: &PgPool) {
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES (99999, 'from a newer release', true, decode('00', 'hex'), 0)",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// The rollback case: the previous release starts against a schema one migration ahead.
+    #[sqlx::test]
+    async fn starts_against_a_newer_schema(db: PgPool) {
+        add_unknown_migration(&db).await;
+        let mut connection = db.acquire().await.unwrap();
+
+        // sqlx's default refuses it, which is what made a rollback crash-loop.
+        let strict = sqlx::migrate!("./migrations");
+        assert!(strict.run(&mut *connection).await.is_err());
+
+        migrate(&mut connection).await.unwrap();
+    }
+
+    /// Migrations run without the app's statement timeout and with a bounded lock wait.
+    #[sqlx::test]
+    async fn lifts_the_statement_timeout_while_migrating(db: PgPool) {
+        let mut connection = db.acquire().await.unwrap();
+        sqlx::query("SET statement_timeout = '5s'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+
+        migrate(&mut connection).await.unwrap();
+
+        let statement: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        let lock: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(statement, "0");
+        assert_eq!(lock, "10s");
+    }
 }

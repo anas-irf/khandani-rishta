@@ -211,7 +211,7 @@ WHERE kind = 'send_email' AND status = 'succeeded' AND last_error IS NULL
   AND finished_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC';
 ```
 
-It sends only if the count is below the ceiling for its priority:
+The partial index `jobs_emails_sent_idx` (04 section 11) holds only sent emails, ordered by `finished_at`, so the count reads today's sent emails and nothing else, whatever the size of `jobs`. It sends only if the count is below the ceiling for its priority:
 
 | Priority | Kinds | Ceiling | When over the ceiling |
 |---|---|---|---|

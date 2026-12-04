@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::domain::time::KARACHI;
 use crate::jobs::kind_spec;
+use crate::jobs::worker::SUPERSEDED;
 
 const TICK: Duration = Duration::from_secs(30);
 
@@ -170,16 +171,42 @@ pub async fn tick(db: &PgPool, now: OffsetDateTime) -> sqlx::Result<usize> {
     Ok(enqueued)
 }
 
-/// Puts jobs left `running` by a stopped worker back in the queue (19 section 1.6).
+/// Puts jobs left `running` by a stopped worker back in the queue (19 section 1.6). Returns how
+/// many were handled.
+///
+/// A job with no attempts left becomes `dead`. Any other goes back to the queue unless another
+/// queued job holds its `(kind, dedupe_key)`, or a newer stuck job with the same key goes back
+/// instead: then it is superseded (19 section 1.5). Without these checks, one stuck job clashing
+/// with the unique `jobs_dedupe_idx` would make this single statement fail for all of them.
 pub async fn recover_stuck(db: &PgPool) -> sqlx::Result<u64> {
     Ok(sqlx::query(
-        "UPDATE jobs
-         SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
-             finished_at = CASE WHEN attempts >= max_attempts THEN now() ELSE NULL END,
-             locked_at = NULL,
-             last_error = 'recovered: worker stopped'
-         WHERE status = 'running' AND locked_at < now() - interval '10 minutes'",
+        "WITH stuck AS MATERIALIZED (
+             SELECT j.id,
+                    j.attempts >= j.max_attempts AS exhausted,
+                    EXISTS (SELECT 1 FROM jobs q
+                            WHERE q.kind = j.kind AND q.dedupe_key = j.dedupe_key AND q.id <> j.id
+                              AND (q.status = 'queued'
+                                   -- a newer stuck job with the same key goes back instead
+                                   OR (q.status = 'running'
+                                       AND q.locked_at < now() - interval '10 minutes'
+                                       AND q.attempts < q.max_attempts
+                                       AND (q.created_at, q.id) > (j.created_at, j.id)))) AS superseded
+             FROM jobs j
+             WHERE j.status = 'running' AND j.locked_at < now() - interval '10 minutes'
+         )
+         UPDATE jobs j
+         SET status      = CASE WHEN s.exhausted THEN 'dead'
+                                WHEN s.superseded THEN 'succeeded'
+                                ELSE 'queued' END,
+             finished_at = CASE WHEN s.exhausted OR s.superseded THEN now() END,
+             locked_at   = NULL,
+             last_error  = CASE WHEN s.superseded AND NOT s.exhausted THEN $1
+                                ELSE 'recovered: worker stopped' END
+         FROM stuck s
+         -- Checked again on the row itself, so a job a worker finished meanwhile is left alone.
+         WHERE j.id = s.id AND j.status = 'running' AND j.locked_at < now() - interval '10 minutes'",
     )
+    .bind(SUPERSEDED)
     .execute(db)
     .await?
     .rows_affected())
@@ -307,6 +334,94 @@ mod tests {
                 (1, recovered.clone(), "queued".to_owned()),
                 (1, None, "running".to_owned()),
                 (3, recovered, "dead".to_owned()),
+            ]
+        );
+    }
+
+    /// `(dedupe_key, status, last_error, finished)` of every job, oldest first.
+    async fn recovered(db: &PgPool) -> Vec<(Option<String>, String, Option<String>, bool)> {
+        sqlx::query_as(
+            "SELECT dedupe_key, status, last_error, finished_at IS NOT NULL
+             FROM jobs ORDER BY created_at, id",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    /// A stuck job whose key a queued job holds is superseded rather than queued next to it,
+    /// and the other stuck jobs are recovered in the same run (19 section 1.6).
+    #[sqlx::test]
+    async fn a_stuck_job_with_a_queued_twin_is_superseded(db: PgPool) {
+        sqlx::query(
+            "INSERT INTO jobs (kind, dedupe_key, status, attempts, max_attempts, locked_at, created_at)
+             VALUES ('send_email', 'unread:u1', 'running', 1, 5, now() - interval '11 minutes', now() - interval '3 hours'),
+                    ('send_email', 'unread:u1', 'queued', 0, 5, NULL, now() - interval '2 hours'),
+                    ('cleanup_uploads', NULL, 'running', 1, 3, now() - interval '11 minutes', now() - interval '1 hour')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(recover_stuck(&db).await.unwrap(), 2);
+
+        let key = Some("unread:u1".to_owned());
+        assert_eq!(
+            recovered(&db).await,
+            vec![
+                (
+                    key.clone(),
+                    "succeeded".to_owned(),
+                    Some(SUPERSEDED.to_owned()),
+                    true
+                ),
+                (key, "queued".to_owned(), None, false),
+                (
+                    None,
+                    "queued".to_owned(),
+                    Some("recovered: worker stopped".to_owned()),
+                    false
+                ),
+            ]
+        );
+    }
+
+    /// Of stuck jobs that share a key, only the newest with attempts left goes back; older ones
+    /// are superseded by it, and one with no attempts left still dies.
+    #[sqlx::test]
+    async fn of_stuck_jobs_sharing_a_key_only_the_newest_goes_back(db: PgPool) {
+        sqlx::query(
+            "INSERT INTO jobs (kind, dedupe_key, status, attempts, max_attempts, locked_at, created_at)
+             VALUES ('send_push', 'msg:c1:u1', 'running', 1, 4, now() - interval '20 minutes', now() - interval '30 minutes'),
+                    ('send_push', 'msg:c1:u1', 'running', 2, 4, now() - interval '15 minutes', now() - interval '20 minutes'),
+                    ('send_push', 'msg:c1:u1', 'running', 4, 4, now() - interval '12 minutes', now() - interval '15 minutes'),
+                    ('send_push', 'msg:c2:u1', 'running', 1, 4, now() - interval '12 minutes', now() - interval '14 minutes')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(recover_stuck(&db).await.unwrap(), 4);
+
+        let key = Some("msg:c1:u1".to_owned());
+        let stopped = Some("recovered: worker stopped".to_owned());
+        assert_eq!(
+            recovered(&db).await,
+            vec![
+                (
+                    key.clone(),
+                    "succeeded".to_owned(),
+                    Some(SUPERSEDED.to_owned()),
+                    true
+                ),
+                (key.clone(), "queued".to_owned(), stopped.clone(), false),
+                (key, "dead".to_owned(), stopped.clone(), true),
+                (
+                    Some("msg:c2:u1".to_owned()),
+                    "queued".to_owned(),
+                    stopped,
+                    false
+                ),
             ]
         );
     }

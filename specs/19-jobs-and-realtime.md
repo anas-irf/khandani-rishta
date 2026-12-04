@@ -22,7 +22,7 @@ A job is one row of `jobs` (04 section 11).
 | `attempts`, `max_attempts` | Attempts made so far and the limit |
 | `dedupe_key` | Optional. At most one `queued` job per (`kind`, `dedupe_key`) |
 | `locked_at` | When a worker claimed it |
-| `last_error` | Last failure text, or a `skipped:<reason>` note on a job that chose not to act |
+| `last_error` | Last failure text, a `skipped:<reason>` note on a job that chose not to act, or `superseded by a queued job` (1.5) |
 | `finished_at` | When it reached `succeeded` or `dead` |
 
 Guarantee: **at least once**. A job can run twice (after a crash or a timeout), so every handler must be idempotent: running it again must not duplicate an email, a notification or a row.
@@ -104,9 +104,24 @@ Rules:
 -- success
 UPDATE jobs SET status = 'succeeded', finished_at = now(), locked_at = NULL, last_error = $2 WHERE id = $1;
 
--- failure with attempts left
-UPDATE jobs SET status = 'queued', locked_at = NULL, last_error = $2,
-       run_at = now() + make_interval(secs => $3) WHERE id = $1;
+-- failure with attempts left: back to the queue, unless the job is superseded (see below)
+WITH job AS MATERIALIZED (
+    SELECT j.id,
+           EXISTS (SELECT 1 FROM jobs q
+                   WHERE q.kind = j.kind AND q.dedupe_key = j.dedupe_key
+                     AND q.status = 'queued' AND q.id <> j.id) AS superseded
+    FROM jobs j
+    WHERE j.id = $1
+)
+UPDATE jobs j
+SET status      = CASE WHEN job.superseded THEN 'succeeded' ELSE 'queued' END,
+    finished_at = CASE WHEN job.superseded THEN now() END,
+    locked_at   = NULL,
+    last_error  = CASE WHEN job.superseded THEN 'superseded by a queued job' ELSE $2 END,
+    run_at      = CASE WHEN job.superseded THEN j.run_at
+                       ELSE now() + make_interval(secs => $3) END
+FROM job
+WHERE j.id = job.id;
 
 -- failure, no attempts left
 UPDATE jobs SET status = 'dead', finished_at = now(), locked_at = NULL, last_error = $2 WHERE id = $1;
@@ -126,20 +141,47 @@ A job becomes `dead` when `attempts = max_attempts` and the attempt fails. Every
 
 The schema has no `failed` status (04 section 11): a failed attempt goes straight back to `queued` or to `dead`.
 
+**Superseded jobs.** A running job goes back to `queued` in three places: a failure with attempts left (above), a job that postpones itself (quiet hours in 2.6, the email budget in 2.7) and the recovery of a stuck job (1.6). While it ran, another job with the same `kind` and `dedupe_key` may have been enqueued, and `jobs_dedupe_idx` lets only one of them be `queued`. Putting the job back regardless would fail on that index and leave it `running`. So each of these updates checks, in the same statement, that no other queued job holds the key. If one does, the job is not put back: it finishes as `succeeded` with `last_error = 'superseded by a queued job'`, and the queued job does the work. Rules:
+
+1. A job without a `dedupe_key` is never superseded.
+2. A failure on the last attempt still makes the job `dead`, whether or not a queued job holds the key.
+3. A superseded job has a `last_error`, so like a skipped job it does not count as an email sent (14 section 5.2).
+4. The check sits in a `MATERIALIZED` CTE so that it runs once per job; inlined, PostgreSQL would repeat it for every `CASE`. `jobs_dedupe_idx` serves it.
+5. A job with the same key enqueued while the update itself runs can still make it fail on the index. The job then stays `running` and the recovery of 1.6 settles it.
+
 ### 1.6 Recovery of stuck jobs
 
 If the process dies while a job is `running`, the row stays `running`. Every minute the scheduler runs:
 
 ```sql
-UPDATE jobs
-SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
-    finished_at = CASE WHEN attempts >= max_attempts THEN now() ELSE NULL END,
-    locked_at = NULL,
-    last_error = 'recovered: worker stopped'
-WHERE status = 'running' AND locked_at < now() - interval '10 minutes';
+WITH stuck AS MATERIALIZED (
+    SELECT j.id,
+           j.attempts >= j.max_attempts AS exhausted,
+           EXISTS (SELECT 1 FROM jobs q
+                   WHERE q.kind = j.kind AND q.dedupe_key = j.dedupe_key AND q.id <> j.id
+                     AND (q.status = 'queued'
+                          -- a newer stuck job with the same key goes back instead
+                          OR (q.status = 'running' AND q.locked_at < now() - interval '10 minutes'
+                              AND q.attempts < q.max_attempts
+                              AND (q.created_at, q.id) > (j.created_at, j.id)))) AS superseded
+    FROM jobs j
+    WHERE j.status = 'running' AND j.locked_at < now() - interval '10 minutes'
+)
+UPDATE jobs j
+SET status      = CASE WHEN s.exhausted THEN 'dead'
+                       WHEN s.superseded THEN 'succeeded'
+                       ELSE 'queued' END,
+    finished_at = CASE WHEN s.exhausted OR s.superseded THEN now() END,
+    locked_at   = NULL,
+    last_error  = CASE WHEN s.superseded AND NOT s.exhausted THEN 'superseded by a queued job'
+                       ELSE 'recovered: worker stopped' END
+FROM stuck s
+WHERE j.id = s.id AND j.status = 'running' AND j.locked_at < now() - interval '10 minutes';
 ```
 
-Ten minutes is longer than any job timeout (2.1), so a job that is still legitimately running is never taken.
+Ten minutes is longer than any job timeout (2.1), so a job that is still legitimately running is never taken. The outer `WHERE` repeats the condition so that a job a worker finished in the meantime is left alone.
+
+A stuck job with no attempts left becomes `dead`. Any other goes back to the queue unless it is superseded (1.5). Several stuck jobs can share a key (a job enqueued while its twin ran, then both stopped): only the newest of those with attempts left goes back, because it carries the latest payload, and the others are superseded by it. One statement handles every stuck job, so these checks are what keep one conflict from blocking the recovery of all the others. The index `jobs_key_idx` (04 section 11) serves the check.
 
 ### 1.7 Graceful shutdown
 
@@ -153,7 +195,7 @@ Because jobs are idempotent, an abandoned job that had already done part of its 
 
 ### 1.8 Housekeeping
 
-`cleanup_old_rows` deletes `succeeded` jobs after 7 days and `dead` jobs after 30 days. The email budget (14 section 5.2) and the scheduler's "already ran" check (section 3.2) both rely on `succeeded` rows being kept for at least 7 days.
+`cleanup_old_rows` deletes `succeeded` jobs after 7 days and `dead` jobs after 30 days (2.13); the index `jobs_finished_idx` (04 section 11) lets it find them without reading the whole table. The email budget (14 section 5.2) and the scheduler's "already ran" check (section 3.2) both rely on `succeeded` rows being kept for at least 7 days.
 
 ## 2. Job kinds
 
@@ -242,7 +284,7 @@ Sends one push type to every Android device of a user. Content rules are in 14 s
 
 1. Load the user and `notification_preferences`. If the user is not `active`, return `Skipped`.
 2. If the event has a preference column and it is false, return `Skipped("preference")`.
-3. If the current local time is inside the user's quiet hours, set `run_at` to the end of the window and return the job to `queued` without counting an attempt (decrease `attempts` by 1).
+3. If the current local time is inside the user's quiet hours, set `run_at` to the end of the window and return the job to `queued` without counting an attempt (decrease `attempts` by 1). If a job with the same key was queued meanwhile, this one is superseded instead (1.5).
 4. For `type = "message"`: return `Skipped` unless the connection is `active`, not muted by the user, has `unread_count > 0` for the user, and the user has no open socket.
 5. Load `user_devices` with `platform = 'android'`. None: `Skipped("no devices")`.
 6. Get an access token with `gcp_auth` (cached until it expires) and `POST https://fcm.googleapis.com/v1/projects/{project_id}/messages:send` once per device.
@@ -298,7 +340,9 @@ For each `verification_requests` row with `media_purge_after <= now()` and `medi
 
 ### 2.13 `cleanup_old_rows`
 
-Applies the retention table of 04 section 12. One statement per line, each limited to 5,000 rows per run so no single transaction is large:
+Applies the retention table of 04 section 12. One statement per line, each deleting at most 5,000 rows at a time so no single transaction is large. A statement runs again while its last batch was full, up to 10 batches (50,000 rows) per run; what is left over is taken the next day.
+
+A statement that fails is logged and the job goes on with the next one; the `data_exports` line always runs, after the deletes. If any statement failed, the job then fails with an error naming them, so it is retried (1.5) and, if the failure persists, ends `dead` and reaches Sentry.
 
 | Target | Condition |
 |---|---|
@@ -380,7 +424,7 @@ WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE kind = $2 AND dedupe_key = $4)
 ON CONFLICT (kind, dedupe_key) WHERE status = 'queued' AND dedupe_key IS NOT NULL DO NOTHING;
 ```
 
-The `NOT EXISTS` test sees jobs in every status (finished jobs are kept 7 days), and the partial unique index covers the race between two inserts. So even if two API instances ran, a period would produce one job.
+The `NOT EXISTS` test sees jobs in every status (finished jobs are kept 7 days), and the partial unique index covers the race between two inserts. So even if two API instances ran, a period would produce one job. The index `jobs_key_idx` (04 section 11) serves the test, so it stays fast as the table grows.
 
 Timing rules:
 

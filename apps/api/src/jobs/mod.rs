@@ -144,7 +144,8 @@ pub enum JobOutcome {
     Done,
     /// The job chose not to act; recorded as `skipped:<reason>` in `last_error`.
     Skipped(String),
-    /// Run again at this time without counting the attempt (quiet hours, 19 section 2.6).
+    /// Run again at this time without counting the attempt (quiet hours, 19 section 2.6), unless
+    /// a queued job with the same key supersedes it meanwhile (19 section 1.5).
     Postpone(OffsetDateTime),
 }
 

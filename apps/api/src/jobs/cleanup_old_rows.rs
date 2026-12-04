@@ -1,7 +1,10 @@
 //! The `cleanup_old_rows` job (19 section 2.13): applies the retention table of 04 section 12.
 //!
-//! One statement per line of the table, each limited to 5,000 rows per run so that no single
-//! transaction is large. What is left over is taken the next day.
+//! One statement per line of the table, each deleting at most 5,000 rows at a time so that no
+//! single transaction is large. A statement runs again while its batch comes back full, up to
+//! 10 batches per run; what is left over is taken the next day. A failing statement does not
+//! stop the others, and exports are always expired; the job then fails naming the statements
+//! that failed, so the failure is retried and stays visible.
 //!
 //! Two lines of the table are read like this:
 //!
@@ -16,13 +19,26 @@ use sqlx::PgPool;
 use crate::jobs::{ClaimedJob, JobOutcome, NewJob, enqueue};
 use crate::state::AppState;
 
-/// Rows one statement may delete per run.
-const LIMIT: i64 = 5000;
-
 /// Keys per `delete_objects` job (19 section 2.3).
 const KEYS_PER_JOB: usize = 1000;
 
-/// `(what, sql)`: each statement takes the row limit as `$1` and deletes at most that many.
+/// How much a run deletes: each statement deletes at most `size` rows at a time, and runs again
+/// while a batch comes back full, at most `max` times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Batches {
+    pub size: i64,
+    pub max: u32,
+}
+
+impl Batches {
+    /// 5,000 rows at a time, at most 50,000 rows per statement and day (19 section 2.13).
+    pub const DAILY: Self = Self {
+        size: 5000,
+        max: 10,
+    };
+}
+
+/// `(what, sql)`: each statement takes the batch size as `$1` and deletes at most that many.
 const STATEMENTS: &[(&str, &str)] = &[
     (
         "profile_views",
@@ -119,12 +135,14 @@ const STATEMENTS: &[(&str, &str)] = &[
 ];
 
 pub async fn run(state: &AppState, _job: &ClaimedJob) -> anyhow::Result<JobOutcome> {
+    run_with(state, Batches::DAILY).await
+}
+
+/// [`run`] with the batches given, so that a test can use small ones.
+pub async fn run_with(state: &AppState, batches: Batches) -> anyhow::Result<JobOutcome> {
+    let mut failed: Vec<&str> = Vec::new();
     for (what, sql) in STATEMENTS {
-        let deleted = sqlx::query(*sql)
-            .bind(LIMIT)
-            .execute(&state.db)
-            .await?
-            .rows_affected();
+        let (deleted, error) = delete_in_batches(&state.db, sql, batches).await;
         if deleted > 0 {
             tracing::info!(
                 event = "cleanup.deleted",
@@ -133,23 +151,61 @@ pub async fn run(state: &AppState, _job: &ClaimedJob) -> anyhow::Result<JobOutco
                 "old rows deleted"
             );
         }
+        if let Some(error) = error {
+            tracing::warn!(what = *what, %error, "cleanup statement failed, going on");
+            failed.push(*what);
+        }
     }
-    let expired = expire_exports(&state.db).await?;
-    if expired > 0 {
-        tracing::info!(
-            event = "cleanup.deleted",
-            what = "data_exports",
-            deleted = expired,
-            "exports expired"
-        );
-        state.jobs.wake();
+    match expire_exports(&state.db, batches.size).await {
+        Ok(0) => {}
+        Ok(expired) => {
+            tracing::info!(
+                event = "cleanup.deleted",
+                what = "data_exports",
+                deleted = expired,
+                "exports expired"
+            );
+            state.jobs.wake();
+        }
+        Err(error) => {
+            tracing::warn!(what = "data_exports", %error, "expiring exports failed");
+            failed.push("data_exports");
+        }
+    }
+    // What the other statements deleted stays deleted; the retry runs every statement again.
+    if !failed.is_empty() {
+        anyhow::bail!("cleanup failed for {}", failed.join(", "));
     }
     Ok(JobOutcome::Done)
 }
 
-/// Marks `ready` exports whose link has run out as `expired`, clears the key, and enqueues the
-/// deletion of the files. Returns how many were expired.
-async fn expire_exports(db: &PgPool) -> anyhow::Result<usize> {
+/// Runs one delete statement batch after batch while a batch comes back full, at most
+/// `batches.max` times. Returns the rows deleted and the error that stopped it, if any: the
+/// batches before an error stay deleted.
+async fn delete_in_batches(
+    db: &PgPool,
+    sql: &'static str,
+    batches: Batches,
+) -> (u64, Option<sqlx::Error>) {
+    let mut total = 0;
+    for _ in 0..batches.max {
+        match sqlx::query(sql).bind(batches.size).execute(db).await {
+            Ok(result) => {
+                let deleted = result.rows_affected();
+                total += deleted;
+                if i64::try_from(deleted).unwrap_or(i64::MAX) < batches.size {
+                    break;
+                }
+            }
+            Err(error) => return (total, Some(error)),
+        }
+    }
+    (total, None)
+}
+
+/// Marks `ready` exports whose link has run out as `expired` (at most `limit` per run), clears
+/// the key, and enqueues the deletion of the files. Returns how many were expired.
+async fn expire_exports(db: &PgPool, limit: i64) -> sqlx::Result<usize> {
     let mut tx = db.begin().await?;
     // `due.file_key` is the key before the update clears it.
     let keys: Vec<Option<String>> = sqlx::query_scalar(
@@ -161,7 +217,7 @@ async fn expire_exports(db: &PgPool) -> anyhow::Result<usize> {
          FROM due WHERE d.id = due.id
          RETURNING due.file_key",
     )
-    .bind(LIMIT)
+    .bind(limit)
     .fetch_all(&mut *tx)
     .await?;
     let count = keys.len();
@@ -182,6 +238,8 @@ mod tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
+    use super::{Batches, run_with};
+    use crate::jobs::JobOutcome;
     use crate::test_support::TestApp;
 
     async fn run_cleanup(app: &TestApp) {
@@ -536,6 +594,118 @@ mod tests {
         assert_eq!(
             count(&app, "SELECT count(*) FROM banned_identities").await,
             1
+        );
+    }
+
+    /// `n` succeeded jobs that finished 8 days ago, past their 7 days.
+    async fn old_jobs(app: &TestApp, n: i32) {
+        sqlx::query(
+            "INSERT INTO jobs (kind, status, finished_at)
+             SELECT 'send_push', 'succeeded', now() - interval '8 days' FROM generate_series(1, $1)",
+        )
+        .bind(n)
+        .execute(app.db())
+        .await
+        .unwrap();
+    }
+
+    /// A statement runs again while its batch comes back full, up to the cap of the run, so a
+    /// backlog larger than one batch goes in one run instead of one batch a day.
+    #[sqlx::test]
+    async fn deletes_batch_after_batch_up_to_the_cap(db: PgPool) {
+        let app = TestApp::new(db).await;
+        old_jobs(&app, 5).await;
+        sqlx::query(
+            "INSERT INTO jobs (kind, status, finished_at) VALUES ('send_push', 'succeeded', now())",
+        )
+        .execute(app.db())
+        .await
+        .unwrap();
+
+        let outcome = run_with(&app.state, Batches { size: 2, max: 10 }).await;
+        assert_eq!(outcome.unwrap(), JobOutcome::Done);
+        assert_eq!(
+            count(&app, "SELECT count(*) FROM jobs").await,
+            1,
+            "three batches took the 5 old jobs, the recent one stays"
+        );
+
+        old_jobs(&app, 5).await;
+        run_with(&app.state, Batches { size: 2, max: 2 })
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&app, "SELECT count(*) FROM jobs").await,
+            2,
+            "two batches of 2: one old job is left for the next run"
+        );
+    }
+
+    /// A failing statement does not stop the others or the expiry of exports, and the job fails
+    /// naming it, so it is retried and the failure stays visible (19 section 2.13).
+    #[sqlx::test]
+    async fn a_failing_statement_does_not_stop_the_others(db: PgPool) {
+        let app = TestApp::new(db).await;
+        let member = app.member().await;
+        // Deleting notifications fails, as it would on a statement timeout.
+        sqlx::query(
+            "CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'deletes are refused'; END $$",
+        )
+        .execute(app.db())
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON notifications
+             FOR EACH STATEMENT EXECUTE FUNCTION refuse_delete()",
+        )
+        .execute(app.db())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO notifications (user_id, type, created_at)
+             VALUES ($1, 'profile_approved', now() - interval '91 days')",
+        )
+        .bind(member.user_id)
+        .execute(app.db())
+        .await
+        .unwrap();
+        old_jobs(&app, 1).await;
+        sqlx::query(
+            "INSERT INTO data_exports (user_id, status, file_key, expires_at)
+             VALUES ($1, 'ready', 'exports/old.json', now() - interval '1 hour')",
+        )
+        .bind(member.user_id)
+        .execute(app.db())
+        .await
+        .unwrap();
+
+        run_cleanup(&app).await;
+
+        assert_eq!(count(&app, "SELECT count(*) FROM notifications").await, 1);
+        assert_eq!(
+            count(&app, "SELECT count(*) FROM jobs WHERE kind = 'send_push'").await,
+            0,
+            "the statements after the failing one ran"
+        );
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM data_exports WHERE status = 'expired'"
+            )
+            .await,
+            1,
+            "exports expired all the same"
+        );
+        let (status, last_error): (String, Option<String>) =
+            sqlx::query_as("SELECT status, last_error FROM jobs WHERE kind = 'cleanup_old_rows'")
+                .fetch_one(app.db())
+                .await
+                .unwrap();
+        assert_eq!(status, "queued", "failed, so retried later");
+        assert_eq!(
+            last_error.as_deref(),
+            Some("cleanup failed for notifications")
         );
     }
 }

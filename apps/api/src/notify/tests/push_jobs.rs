@@ -442,6 +442,55 @@ async fn quiet_hours_hold_the_push_until_the_window_ends(db: PgPool) {
     );
 }
 
+/// A chat push held by quiet hours while another message queued the next push of the chat: the
+/// held one is superseded instead of going back to the queue next to it, which the unique
+/// `jobs_dedupe_idx` forbids (19 section 1.5). The queued push carries on.
+#[sqlx::test]
+async fn a_held_push_with_a_queued_twin_is_superseded(db: PgPool) {
+    let w = World::new(db).await;
+    add_device(&w.app, w.him.user_id, "token-him").await;
+    let connection = chat_with_unread(&w, 1).await;
+    set_quiet_hours(&w, "Asia/Karachi", true).await;
+    queue_chat_push(&w, connection).await;
+    let held = worker::claim(w.app.db())
+        .await
+        .unwrap()
+        .expect("the push is due");
+    assert!(
+        queue_message_push(w.app.db(), w.him.user_id, connection)
+            .await
+            .unwrap(),
+        "a message while the push runs queues the next one"
+    );
+
+    worker::execute(&w.app.state, held.clone()).await.unwrap();
+
+    let jobs: Vec<(Uuid, String, i16, Option<String>, bool)> = sqlx::query_as(
+        "SELECT id, status, attempts, last_error, finished_at IS NOT NULL
+         FROM jobs WHERE kind = 'send_push' ORDER BY created_at, id",
+    )
+    .fetch_all(w.app.db())
+    .await
+    .unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(
+        jobs[0],
+        (
+            held.id,
+            "succeeded".to_owned(),
+            0,
+            Some(worker::SUPERSEDED.to_owned()),
+            true
+        ),
+        "postponing does not count the attempt"
+    );
+    assert_eq!(
+        (jobs[1].1.as_str(), jobs[1].2, jobs[1].3.as_deref()),
+        ("queued", 0, None)
+    );
+    assert!(w.app.push.sent.lock().unwrap().is_empty());
+}
+
 /// A push sender that can be told to fail.
 struct Flaky {
     outcome: Mutex<Option<ServiceError>>,

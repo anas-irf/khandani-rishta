@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Tests infra/azure/bin/deploy.sh: activation, rollback, the report of a failed rollback and
-# release pruning. sudo, systemctl, journalctl, curl and sleep are stubbed, and the script runs
-# against a temporary folder instead of /opt/khandani. Needs GNU coreutils and findutils (Linux).
+# Tests infra/azure/bin/deploy.sh: activation, rollback (also after a failed activation), the
+# report of a failed rollback, serialized deploys and release pruning. sudo, systemctl,
+# journalctl, curl and sleep are stubbed; the script runs against a temporary folder instead of
+# /opt/khandani, and units are installed into a stand-in for /etc/systemd/system. Needs GNU
+# coreutils, findutils and flock (Linux).
 #
 # Usage: infra/azure/tests/deploy-test.sh [path/to/deploy.sh]
 # The conditions passed to check are evaluated later on purpose, and read rc and out there.
@@ -25,15 +27,31 @@ check() { # description, condition
 setup() {
   W="$(mktemp -d)"
   export ROOT="$W/opt"
+  export ETC="$W/etc-systemd-system"
   export LOG="$W/log"
-  mkdir -p "$ROOT/releases" "$W/bin"
+  mkdir -p "$ROOT/releases" "$ETC" "$W/bin"
   : >"$LOG"
+  # `install` copies into $ETC, and only to /etc/systemd/system/. It fails for the release
+  # named in FAIL_INSTALL_FOR. Every call is logged; `systemctl restart` also logs what it starts.
   cat >"$W/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$LOG"
-if [[ "$1" == "systemctl" && "$2" == "restart" ]]; then
-  echo "restart -> $(basename "$(readlink -e "$ROOT/current")")" >> "$LOG"
-fi
+case "$1" in
+  install)
+    shift 3 # install -m 0644
+    destination="${*: -1}"
+    [[ "$destination" == "/etc/systemd/system/" ]] || exit 1
+    for unit in "${@:1:$#-1}"; do
+      [[ -n "${FAIL_INSTALL_FOR:-}" && "$unit" == *"/releases/${FAIL_INSTALL_FOR}/"* ]] && exit 1
+      cp "$unit" "$ETC/"
+    done
+    ;;
+  systemctl)
+    if [[ "$2" == "restart" ]]; then
+      echo "restart -> $(basename "$(readlink -e "$ROOT/current")")" >> "$LOG"
+    fi
+    ;;
+esac
 exit 0
 EOF
   # Ready only while `current` points at a release named in READY_RELEASES.
@@ -61,11 +79,13 @@ release() { # id, age in days (the archive's ./ entry gives the folder its build
 }
 
 deploy() { # release id; sets rc and out
-  out="$(PATH="$W/bin:$PATH" READY_TIMEOUT=1 bash "$W/deploy.sh" "$1" 2>&1)"
+  out="$(PATH="$W/bin:$PATH" READY_TIMEOUT=1 LOCK_WAIT=1 bash "$W/deploy.sh" "$1" 2>&1)"
   rc=$?
 }
 
 current() { basename "$(readlink -e "$ROOT/current")"; }
+unit() { cat "$ETC/khandani-api.service" 2>/dev/null; }
+restarts() { grep "^restart" "$LOG" | tr "\n" " "; }
 
 echo "A ready release goes live"
 setup
@@ -75,7 +95,7 @@ ln -s "$ROOT/releases/r1" "$ROOT/current"
 READY_RELEASES="r1 r2" deploy r2
 check "exits 0" '[[ $rc -eq 0 ]]'
 check "current is r2" '[[ $(current) == r2 ]]'
-check "installs the units of r2" 'grep -q "install -m 0644 $ROOT/releases/r2/systemd/" "$LOG"'
+check "installs the units of r2" '[[ $(unit) == "unit of r2" ]]'
 check "says it is live" '[[ $out == *"Release r2 is live"* ]]'
 
 echo "A release that never gets ready rolls back to the previous one"
@@ -86,8 +106,19 @@ ln -s "$ROOT/releases/r1" "$ROOT/current"
 READY_RELEASES="r1" deploy r2
 check "exits 1" '[[ $rc -eq 1 ]]'
 check "current is r1 again" '[[ $(current) == r1 ]]'
-check "restarts r2, then r1" '[[ $(grep "^restart" "$LOG" | tr "\n" " ") == "restart -> r2 restart -> r1 " ]]'
-check "puts back the units of r1" '[[ $(grep -o "releases/r[12]/systemd" "$LOG" | tr "\n" " ") == "releases/r2/systemd releases/r1/systemd " ]]'
+check "restarts r2, then r1" '[[ $(restarts) == "restart -> r2 restart -> r1 " ]]'
+check "puts back the units of r1" '[[ $(unit) == "unit of r1" ]]'
+check "says the rollback is live" '[[ $out == *"Rolled back: r1 is live again"* ]]'
+
+echo "A release whose activation fails rolls back too"
+setup
+release r1 3
+release r2 1
+ln -s "$ROOT/releases/r1" "$ROOT/current"
+FAIL_INSTALL_FOR=r2 READY_RELEASES="r1 r2" deploy r2
+check "exits 1" '[[ $rc -eq 1 ]]'
+check "current is r1" '[[ $(current) == r1 ]]'
+check "keeps the units of r1" '[[ $(unit) == "unit of r1" ]]'
 check "says the rollback is live" '[[ $out == *"Rolled back: r1 is live again"* ]]'
 
 echo "A rollback that does not get ready either is reported"
@@ -106,6 +137,18 @@ READY_RELEASES="" deploy r1
 check "exits 1" '[[ $rc -eq 1 ]]'
 check "says so" '[[ $out == *"no other release to roll back to"* ]]'
 
+echo "Redeploying the live release falls back to the last other one"
+setup
+release r1 5
+release r2 3
+release r3 1
+touch -d "2 days ago" "$ROOT/releases/r1" # activated after r2, so r1 is the fallback
+ln -s "$ROOT/releases/r3" "$ROOT/current"
+READY_RELEASES="r1" deploy r3
+check "exits 1" '[[ $rc -eq 1 ]]'
+check "current is r1" '[[ $(current) == r1 ]]'
+check "says the rollback is live" '[[ $out == *"Rolled back: r1 is live again"* ]]'
+
 echo "Redeploying an old release keeps it while it is live"
 setup
 for i in 1 2 3 4 5 6 7; do release "n$i" "$((10 - i))"; done
@@ -118,6 +161,21 @@ check "old is still there" '[[ -x $ROOT/releases/old/khandani-api ]]'
 check "keeps five releases" '[[ $(find "$ROOT/releases" -mindepth 1 -maxdepth 1 -type d | wc -l) -eq 5 ]]'
 check "keeps the previous one" '[[ -d $ROOT/releases/n7 ]]'
 check "prunes the oldest" '[[ ! -d $ROOT/releases/n1 ]]'
+
+echo "A deploy waits for one that is running, then gives up"
+setup
+release r1 3
+release r2 1
+ln -s "$ROOT/releases/r1" "$ROOT/current"
+flock "$ROOT/deploy.lock" sleep 3 &
+holder=$!
+sleep 0.5
+READY_RELEASES="r1 r2" deploy r2
+check "exits 1" '[[ $rc -eq 1 ]]'
+check "says another deploy is running" '[[ $out == *"Another deploy is still running"* ]]'
+check "current is still r1" '[[ $(current) == r1 ]]'
+check "restarts nothing" '! grep -q "^restart" "$LOG"'
+wait "$holder"
 
 echo "A release without its binary changes nothing"
 setup

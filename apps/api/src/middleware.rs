@@ -1,13 +1,13 @@
-//! Cross-cutting request steps that run before the extractors: the Android version check
-//! (15 section 3, 06 section 6.4) and the rate limits counted before a handler runs
-//! (15 section 3.1).
+//! Cross-cutting request steps that run before the extractors: taking the client IP out of the
+//! headers (20 section 8), the Android version check (15 section 3, 06 section 6.4) and the rate
+//! limits counted before a handler runs (15 section 3.1).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Request, State};
+use axum::http::Extensions;
 use axum::http::header::AUTHORIZATION;
-use axum::http::{Extensions, HeaderMap};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use moka::sync::Cache;
@@ -108,23 +108,52 @@ pub async fn android_version_check(
     next.run(request).await
 }
 
-/// The client IP: Cloudflare's `CF-Connecting-IP`, else the socket peer.
-pub fn client_ip(request: &Request) -> String {
-    client_ip_of(request.headers(), request.extensions())
-}
+/// Headers that carry the client's address or its country. Cloudflare sends the first three,
+/// and `True-Client-IP` when that header is turned on for the zone.
+const CLIENT_ADDRESS_HEADERS: [&str; 4] = [
+    "cf-connecting-ip",
+    "x-forwarded-for",
+    "cf-ipcountry",
+    "true-client-ip",
+];
 
-/// [`client_ip`] from the parts of a request, for extractors.
-pub fn client_ip_of(headers: &HeaderMap, extensions: &Extensions) -> String {
-    headers
+/// The client's IP address from Cloudflare's `CF-Connecting-IP` header, which
+/// [`take_client_ip`] moves here. `None` when the header is missing or is not an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientIp(pub Option<IpAddr>);
+
+/// Moves the client IP out of the request headers into a [`ClientIp`] extension and drops the
+/// other [`CLIENT_ADDRESS_HEADERS`]. It runs before the Sentry layers copy the headers, so the
+/// address reaches neither Sentry nor anything else that reads headers (20 section 8).
+pub async fn take_client_ip(mut request: Request, next: Next) -> Response {
+    let headers = request.headers_mut();
+    let ip = headers
         .get("cf-connecting-ip")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+        .and_then(|value| value.trim().parse::<IpAddr>().ok());
+    for name in CLIENT_ADDRESS_HEADERS {
+        headers.remove(name);
+    }
+    request.extensions_mut().insert(ClientIp(ip));
+    next.run(request).await
+}
+
+/// The client IP: Cloudflare's `CF-Connecting-IP`, else the socket peer.
+pub fn client_ip(request: &Request) -> String {
+    client_ip_of(request.extensions())
+}
+
+/// [`client_ip`] from the extensions of a request, for extractors.
+pub fn client_ip_of(extensions: &Extensions) -> String {
+    extensions
+        .get::<ClientIp>()
+        .and_then(|client| client.0)
         .or_else(|| {
             extensions
                 .get::<ConnectInfo<SocketAddr>>()
-                .map(|info| info.0.ip().to_string())
+                .map(|info| info.0.ip())
         })
-        .unwrap_or_else(|| "unknown".to_owned())
+        .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
 }
 
 /// Whether a path belongs to a route of level `public` (15 section 3). No access-level
@@ -246,4 +275,73 @@ pub async fn unmatched(State(state): State<AppState>, request: Request) -> Respo
         .into_response();
     }
     ApiError::NotFound.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// The client IP extension and the headers a handler behind [`take_client_ip`] sees.
+    async fn seen_by_handler(headers: &[(&str, &str)]) -> (Option<ClientIp>, HeaderMap) {
+        let seen = Arc::new(Mutex::new(None));
+        let handler = {
+            let seen = seen.clone();
+            move |request: Request| async move {
+                let ip = request.extensions().get::<ClientIp>().copied();
+                *seen.lock().unwrap() = Some((ip, request.headers().clone()));
+            }
+        };
+        let router = Router::new()
+            .route("/", get(handler))
+            .layer(axum::middleware::from_fn(take_client_ip));
+        let mut request = Request::builder().uri("/");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        seen.lock().unwrap().take().expect("the handler ran")
+    }
+
+    #[tokio::test]
+    async fn the_client_ip_moves_out_of_the_headers() {
+        let (ip, headers) = seen_by_handler(&[
+            ("cf-connecting-ip", "203.0.113.7"),
+            ("x-forwarded-for", "203.0.113.7, 198.51.100.1"),
+            ("cf-ipcountry", "PK"),
+            ("true-client-ip", "203.0.113.7"),
+            ("user-agent", "KhandaniRishta/1.4"),
+        ])
+        .await;
+        assert_eq!(ip, Some(ClientIp(Some("203.0.113.7".parse().unwrap()))));
+        for name in CLIENT_ADDRESS_HEADERS {
+            assert!(!headers.contains_key(name), "{name} is still a header");
+        }
+        assert!(headers.contains_key("user-agent"), "other headers stay");
+    }
+
+    #[tokio::test]
+    async fn without_an_address_the_socket_peer_counts() {
+        let (ip, headers) = seen_by_handler(&[("cf-connecting-ip", "not an address")]).await;
+        assert_eq!(ip, Some(ClientIp(None)));
+        assert!(!headers.contains_key("cf-connecting-ip"));
+
+        let mut extensions = Extensions::new();
+        extensions.insert(ClientIp(None));
+        extensions.insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9000))));
+        assert_eq!(client_ip_of(&extensions), "127.0.0.1");
+        extensions.insert(ClientIp(Some("2001:db8::1".parse().unwrap())));
+        assert_eq!(client_ip_of(&extensions), "2001:db8::1");
+        assert_eq!(client_ip_of(&Extensions::new()), "unknown");
+    }
 }

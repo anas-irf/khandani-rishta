@@ -40,6 +40,7 @@ use crate::error::ApiError;
 use crate::extract::BODY_LIMIT_BYTES;
 use crate::openapi::ApiDoc;
 use crate::state::AppState;
+use crate::telemetry::redacted_path;
 
 /// Header carrying a unique ID for every request. It is also returned to the client.
 const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
@@ -82,23 +83,15 @@ pub fn app(state: AppState) -> Router {
     let middleware = ServiceBuilder::new()
         .layer(SetRequestIdLayer::new(REQUEST_ID_HEADER, MakeRequestUuid))
         .layer(PropagateRequestIdLayer::new(REQUEST_ID_HEADER))
+        // Before the Sentry layers copy the headers (20 section 8).
+        .layer(axum::middleware::from_fn(crate::middleware::take_client_ip))
         .layer(sentry_tower::NewSentryLayer::<Request>::new_from_top())
         .layer(sentry_tower::SentryHttpLayer::new().enable_transaction())
-        .layer(
-            TraceLayer::new_for_http().make_span_with(|request: &Request| {
-                let request_id = request
-                    .headers()
-                    .get(&REQUEST_ID_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("-");
-                tracing::info_span!(
-                    "request",
-                    method = %request.method(),
-                    path = %request.uri().path(),
-                    request_id = %request_id,
-                )
-            }),
-        )
+        // Between the transaction `SentryHttpLayer` starts and the request span.
+        .layer(axum::middleware::from_fn(
+            crate::telemetry::scrub_transaction,
+        ))
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(cors_layer(state.config.cors_allowed_origins.clone()))
         .layer(CompressionLayer::new())
         .layer(TimeoutLayer::with_status_code(
@@ -123,6 +116,22 @@ pub fn app(state: AppState) -> Router {
         .fallback(crate::middleware::unmatched)
         .layer(middleware)
         .with_state(state)
+}
+
+/// The span each request runs in. Its fields go into every log line of the request and become
+/// Sentry span data, so the path is the redacted one (20 section 8.1).
+fn request_span(request: &Request) -> tracing::Span {
+    let request_id = request
+        .headers()
+        .get(&REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    tracing::info_span!(
+        "request",
+        method = %request.method(),
+        path = %redacted_path(request.uri().path()),
+        request_id = %request_id,
+    )
 }
 
 fn cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {

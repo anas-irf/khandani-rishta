@@ -24,7 +24,6 @@ mod tests;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
 use serde_json::Value;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -34,6 +33,7 @@ use crate::db::profiles;
 use crate::error::{ApiResult, ErrorBody};
 use crate::extract::{ApiJson, ApiPath};
 use crate::models::profile::{OwnProfile, Section, SectionBody};
+use crate::routes::me::ConsentContext;
 use crate::state::AppState;
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -103,7 +103,7 @@ async fn get_profile(State(state): State<AppState>, account: Open) -> ApiResult<
 async fn put_section(
     State(state): State<AppState>,
     account: Open,
-    headers: HeaderMap,
+    consent: ConsentContext,
     ApiPath(section): ApiPath<Section>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<OwnProfile>> {
@@ -113,7 +113,7 @@ async fn put_section(
         account.profile_id,
         section,
         body,
-        &headers,
+        &consent,
     )
     .await?;
     if saved.invalidate_account {

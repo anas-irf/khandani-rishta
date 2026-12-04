@@ -492,6 +492,8 @@ The full pipeline, with every check and how to run it locally, is described in [
 
 No log-shipping agent on the VM. It would compete for RAM on a 1 GiB machine.
 
+The API sends Sentry only the method, the path and a few listed headers of each request: never the client IP, the user agent or the query string, and never a push token from a path. Logs follow the same rules. Details in specs/20 sections 8.1 and 8.4.
+
 ## 18. Security baseline
 
 - TLS everywhere, with HSTS on all web hostnames.

@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 
-use axum::http::HeaderMap;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use time::{Date, OffsetDateTime};
@@ -29,6 +28,7 @@ use crate::models::profile::{
     EducationCareerSection, FamilySection, LifestyleSection, LocationSection, Section,
 };
 use crate::reference::ReferenceData;
+use crate::routes::me::ConsentContext;
 use crate::routes::profile::rules::{Checker, dedupe, in_range};
 use crate::state::AppState;
 
@@ -1054,7 +1054,7 @@ pub async fn save(
     profile_id: Uuid,
     section: Section,
     body: Value,
-    headers: &HeaderMap,
+    consent: &ConsentContext,
 ) -> ApiResult<Saved> {
     let reference = state.reference.get();
     let now = OffsetDateTime::now_utc();
@@ -1085,7 +1085,7 @@ pub async fn save(
                     user_id,
                     &plan.consents,
                     &settings,
-                    headers,
+                    consent,
                 )
                 .await?;
             }

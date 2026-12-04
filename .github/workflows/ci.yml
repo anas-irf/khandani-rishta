@@ -97,8 +97,12 @@ jobs:
 
       - name: Lint shell scripts (ShellCheck)
         run: |
-          shellcheck infra/azure/bin/*.sh
+          shellcheck infra/azure/bin/*.sh infra/azure/tests/*.sh
           find .husky -maxdepth 1 -type f -print0 | xargs -0 shellcheck --shell=sh
+
+      # Activation, rollback and pruning of API releases on the VM, with systemd stubbed.
+      - name: Test the deploy script
+        run: bash infra/azure/tests/deploy-test.sh
 
       - name: Check spelling (typos)
         run: typos

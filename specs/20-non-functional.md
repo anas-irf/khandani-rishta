@@ -127,7 +127,7 @@ Database rules that make these achievable:
 
 1. Every query has a `LIMIT` or is by primary key.
 2. Every list endpoint is served by an index listed in 04. Check new queries with `EXPLAIN` against a database seeded with at least 20,000 profiles.
-3. `statement_timeout` is 5 s for the API role.
+3. `statement_timeout` is 5 s for the API role. Migrations at start-up run on a connection of their own without it, with a `lock_timeout` of 10 s.
 4. No N+1 queries: list endpoints fetch photos, relations and reference lookups for the whole page in a fixed number of queries. Reference data is read from memory, never joined.
 5. Transactions are short and never span a network call to another service.
 6. Connection pool: 10 in production, 5 in staging (tech stack section 7). The job worker and the HTTP handlers share it.

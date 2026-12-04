@@ -184,7 +184,7 @@ Each app commits an `.env.example`. Real env files are git-ignored (section 15).
 ### Runtime shape
 
 - One binary runs everything as Tokio tasks: the HTTP and WebSocket server, a background job worker and scheduled maintenance tasks.
-- Migrations are embedded with `sqlx::migrate!` and run at startup, before the server accepts traffic.
+- Migrations are embedded with `sqlx::migrate!` and run at startup, before the server accepts traffic, on their own connection without the statement timeout. Applied migrations the binary doesn't know are accepted, so a rolled-back release still starts; every migration must therefore keep working with the previous release ([ci-cd.md](ci-cd.md#database-migrations)).
 - Background jobs live in a PostgreSQL table and are claimed with `FOR UPDATE SKIP LOCKED`. No Redis, no message broker.
 - Real-time updates use Axum WebSockets with in-process fan-out over Tokio channels. Clients ping every 30 seconds because Cloudflare closes idle connections.
 - Caching uses `moka`, always with a size cap (`max_capacity`), because the VM has 1 GiB of RAM.
@@ -386,7 +386,7 @@ Rough memory budget (1 GiB): Ubuntu about 300 MB, `cloudflared` about 50 MB, the
 1. GitHub Actions builds and tests the release binary.
 2. The deploy job reaches the VM's SSH hostname through Cloudflare Access with a service token.
 3. It uploads the binary to `/opt/khandani/releases/<git-sha>/`, points the `current` symlink at the new release and restarts the service (about one second of downtime). Deploys never touch the env file.
-4. It polls `GET /readyz`. On failure it points `current` back to the previous release and restarts again.
+4. It polls `GET /readyz` for up to 90 seconds. On failure it activates the previous release again, with that release's systemd units, waits for it to become ready and reports whether it did.
 
 Every merge to `main` deploys (section 16).
 

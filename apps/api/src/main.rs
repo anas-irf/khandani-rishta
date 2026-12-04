@@ -238,6 +238,8 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use sqlx::PgPool;
 
     use super::migrate;
@@ -253,17 +255,74 @@ mod tests {
         .unwrap();
     }
 
-    /// The rollback case: the previous release starts against a schema one migration ahead.
+    /// Makes migration 0014 pending again, so a test sees migrations really run. It is safe to
+    /// repeat: it only replaces the placeholder support address.
+    async fn make_0014_pending(db: &PgPool) {
+        sqlx::query(
+            "UPDATE app_settings SET value = '\"support@<domain>\"' WHERE key = 'support.email'",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 14")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    async fn support_email(db: &PgPool) -> String {
+        sqlx::query_scalar("SELECT value #>> '{}' FROM app_settings WHERE key = 'support.email'")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// The rollback case: the previous release starts against a schema one migration ahead, and
+    /// still applies its own pending migrations.
     #[sqlx::test]
     async fn starts_against_a_newer_schema(db: PgPool) {
         add_unknown_migration(&db).await;
+        make_0014_pending(&db).await;
         let mut connection = db.acquire().await.unwrap();
 
-        // sqlx's default refuses it, which is what made a rollback crash-loop.
+        // sqlx's default refuses the unknown migration, which is what made a rollback crash-loop.
         let strict = sqlx::migrate!("./migrations");
         assert!(strict.run(&mut *connection).await.is_err());
 
         migrate(&mut connection).await.unwrap();
+        assert_eq!(support_email(&db).await, "support@khandanirishta.app");
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 14 AND success)",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(recorded, "0014 ran again and was recorded");
+    }
+
+    /// A migration stuck behind a lock (the nightly `pg_dump`, an open admin session) gives up
+    /// after the lock timeout, so the deploy rolls back instead of stalling the site.
+    #[sqlx::test]
+    async fn a_migration_waiting_for_a_lock_gives_up(db: PgPool) {
+        make_0014_pending(&db).await;
+        let mut holder = db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM app_settings WHERE key = 'support.email' FOR UPDATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let mut connection = db.acquire().await.unwrap();
+
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), migrate(&mut connection))
+            .await
+            .expect("the migration gives up by itself");
+        let error = outcome.expect_err("the row is locked");
+        assert!(format!("{error:#}").contains("lock timeout"), "{error:#}");
+        assert!(
+            started.elapsed() >= Duration::from_secs(9),
+            "it waited first"
+        );
+        holder.rollback().await.unwrap();
     }
 
     /// Migrations run without the app's statement timeout and with a bounded lock wait.

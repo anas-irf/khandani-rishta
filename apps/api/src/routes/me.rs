@@ -1,9 +1,11 @@
 //! Account routes (15 section 6): `GET` and `PATCH /v1/me`, consents and client events.
 
-use std::net::IpAddr;
+use std::convert::Infallible;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::header::USER_AGENT;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -17,6 +19,7 @@ use crate::auth::{Auth, Open};
 use crate::domain::types::{ConsentDocument, Locale};
 use crate::error::{ApiResult, ErrorBody, FieldCode, FieldErrors};
 use crate::extract::ApiJson;
+use crate::middleware::ClientIp;
 use crate::models::me::{self, Me};
 use crate::state::AppState;
 
@@ -103,18 +106,33 @@ pub struct ConsentsBody {
     pub documents: Vec<ConsentDocument>,
 }
 
-/// The client IP and user agent recorded with a consent (20 section 3.3).
-pub fn consent_context(headers: &HeaderMap) -> (Option<String>, Option<String>) {
-    let ip = headers
-        .get("cf-connecting-ip")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<IpAddr>().ok())
-        .map(|ip| ip.to_string());
-    let user_agent = headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.chars().take(500).collect());
-    (ip, user_agent)
+/// The client IP and user agent recorded with a consent (20 section 3.3). The IP is the one
+/// `middleware::take_client_ip` took from Cloudflare's header; without it none is recorded.
+#[derive(Debug)]
+pub struct ConsentContext {
+    ip: Option<String>,
+    user_agent: Option<String>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ConsentContext {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let ip = parts
+            .extensions
+            .get::<ClientIp>()
+            .and_then(|client| client.0)
+            .map(|ip| ip.to_string());
+        let user_agent = parts
+            .headers
+            .get(USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.chars().take(500).collect());
+        std::future::ready(Ok(Self { ip, user_agent }))
+    }
 }
 
 /// Records each listed document at its current version. `age_declaration` and
@@ -124,9 +142,9 @@ pub async fn record_consents(
     user_id: Uuid,
     documents: &[ConsentDocument],
     settings: &crate::settings::AppSettings,
-    headers: &HeaderMap,
+    context: &ConsentContext,
 ) -> sqlx::Result<()> {
-    let (ip, user_agent) = consent_context(headers);
+    let ConsentContext { ip, user_agent } = context;
     for document in documents {
         let version = match document {
             ConsentDocument::Privacy => &settings.privacy_version,
@@ -144,8 +162,8 @@ pub async fn record_consents(
         .bind(user_id)
         .bind(document)
         .bind(version)
-        .bind(&ip)
-        .bind(&user_agent)
+        .bind(ip)
+        .bind(user_agent)
         .execute(&mut *conn)
         .await?;
     }
@@ -164,7 +182,7 @@ pub async fn record_consents(
 async fn post_consents(
     State(state): State<AppState>,
     account: Open,
-    headers: HeaderMap,
+    context: ConsentContext,
     ApiJson(body): ApiJson<ConsentsBody>,
 ) -> ApiResult<Json<Me>> {
     let settings = state.settings.get().await?;
@@ -174,7 +192,7 @@ async fn post_consents(
         account.user_id,
         &body.documents,
         &settings,
-        &headers,
+        &context,
     )
     .await?;
     drop(conn);
@@ -500,6 +518,40 @@ mod tests {
             let response = app.get("/v1/me", Some(&user.token)).await;
             assert_eq!(response.json["gate"], "consent_required");
             assert_eq!(response.json["consents_required"], json!(["terms"]));
+        }
+
+        #[sqlx::test]
+        async fn consents_record_the_client_ip_and_user_agent(db: PgPool) {
+            let app = TestApp::new(db).await;
+            let user = app.member_with(|spec| spec.consents = false).await;
+            let response = app
+                .request_with_headers(
+                    "POST",
+                    "/v1/me/consents",
+                    Some(&user.token),
+                    Some(json!({ "documents": ["terms"] }).to_string()),
+                    &[
+                        ("cf-connecting-ip", "203.0.113.5"),
+                        ("user-agent", "KhandaniRishta/1.4"),
+                    ],
+                )
+                .await;
+            assert_eq!(response.status, StatusCode::OK);
+            let recorded: (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT host(ip_address), user_agent FROM user_consents
+                 WHERE user_id = $1 AND document = 'terms'",
+            )
+            .bind(user.user_id)
+            .fetch_one(app.db())
+            .await
+            .unwrap();
+            assert_eq!(
+                recorded,
+                (
+                    Some("203.0.113.5".to_owned()),
+                    Some("KhandaniRishta/1.4".to_owned())
+                )
+            );
         }
 
         #[sqlx::test]

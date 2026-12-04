@@ -105,7 +105,7 @@ impl Refused {
 /// Answers `401 unauthenticated`, or `429 rate_limited` once the IP has used its allowance.
 fn refuse(parts: &mut Parts, state: &AppState) -> ApiError {
     let retry_after_seconds = if parts.headers.contains_key(AUTHORIZATION) {
-        let ip = client_ip_of(&parts.headers, &parts.extensions);
+        let ip = client_ip_of(&parts.extensions);
         state.limiter.check(Group::Unauthenticated, &ip).err()
     } else {
         None

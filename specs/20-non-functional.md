@@ -29,7 +29,7 @@ The infrastructure baseline (TLS, no inbound ports, database firewall, secrets h
 | S-14 | Viewing a decrypted identity number or verification images is itself audited (`verification.view`) | 18 section 8 |
 | S-15 | Uploaded images are re-encoded, which removes metadata such as GPS position, and are checked for type by decoding, not by file extension | 08 section 5.3 |
 | S-16 | CORS allows only the web origins of the environment; the WebSocket handshake checks the `Origin` header against the same list when it is present | API |
-| S-17 | No secrets, tokens, identity numbers, contact details or message bodies in logs or error reports | Section 8 |
+| S-17 | No secrets, tokens, client IP addresses, identity numbers, contact details or message bodies in logs or error reports | Section 8 |
 | S-18 | The Android app blocks screenshots on sensitive screens and stores no member data at rest | 22 section 10 |
 | S-19 | The web app sends a Content Security Policy and never stores tokens | 17 section 14 |
 | S-20 | Enumeration of members is impractical: ids are UUIDs, profile codes are 8 random base32 characters, lookups by code are rate-limited and obey visibility | 15 section 10 |
@@ -186,7 +186,9 @@ Many members are parents using a phone. The baseline is WCAG 2.1 level AA.
 ### 8.1 Logs
 
 - Structured `tracing` logs, one JSON object per line in staging and production (as today), each carrying the request id and, once authenticated, `user_id` and `profile_id`.
-- Never log: tokens, identity numbers, contact details, message bodies, free-text profile content, email addresses, phone numbers, presigned URLs, request or response bodies. Log ids and codes instead.
+- Never log: tokens, client IP addresses, user agents, identity numbers, contact details, message bodies, free-text profile content, email addresses, phone numbers, presigned URLs, request or response bodies. Log ids and codes instead.
+- Every log line of a request carries its method, path and request id, never its query string. The path of `DELETE /v1/me/devices/{push_token}` shows `[redacted]` in place of the push token.
+- The API takes the client IP out of the request headers as soon as a request arrives, and drops the other headers that carry the client's address or country (`X-Forwarded-For`, `CF-IPCountry`, `True-Client-IP`). Rate limiting (15 section 3.1) and consent records (section 3.3) read the IP from where the API keeps it; nothing else sees it.
 - Log levels: `error` for failures needing attention, `warn` for degraded behaviour (quota reached, a disabled integration), `info` for one line per request and for domain events, `debug` for development.
 
 ### 8.2 Domain events
@@ -227,6 +229,7 @@ Some things only a client can observe (a screen was viewed, how long a step took
 ### 8.4 Errors and metrics
 
 - Sentry on the API, the web app and the Android app (tech stack section 17), with personal data scrubbing on and request bodies off.
+- Sentry's own scrubbing of IP addresses covers only `user.ip_address`, so the API chooses what it sends. Of each request, error events and traced transactions get the method, the URL with the path as logged (section 8.1) and no query string, and only the headers `Content-Length`, `Content-Type`, `X-App-Platform`, `X-App-Version-Code` and `X-Request-Id`. Never the client IP, the user agent, cookies or the `Authorization` header. Query strings stay out because staff searches put email addresses and phone numbers in them.
 - Azure Monitor for host and database metrics. `pg_stat_statements` for slow queries.
 - The job table is its own monitor: `ADM-HOME` shows the number of `dead` jobs (`jobs_dead`, 18 section 9).
 

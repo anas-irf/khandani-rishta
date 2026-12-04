@@ -123,6 +123,30 @@ everything again.
   variables (including `WEB_URL` for the smoke tests) and environments are listed in the
   [Azure runbook](../infra/azure/README.md#6-github-settings-for-deploys).
 
+### API deploys and rollback
+
+`infra/azure/bin/deploy.sh` on the VM installs the release's systemd units, points `current` at
+it and restarts the API, which then has 90 seconds to answer `/readyz`. If it doesn't, the
+script activates the previous release the same way, waits for it too, and reports whether it
+came back. The deploy job then fails either way, and its last step prints which release is live.
+
+### Database migrations
+
+The API applies new migrations when it starts, on a connection of its own: without the 5 second
+statement timeout, but giving up after waiting 10 seconds for a table lock (behind the nightly
+`pg_dump`, for example), so the deploy rolls back instead of stalling the site.
+
+A deploy can migrate and still fail its readiness check. The rollback then starts the previous
+release against the newer schema, which works because the API accepts applied migrations it
+doesn't know. So every migration must keep working with the release before it:
+
+- Add tables, nullable columns, defaults and indexes freely.
+- Drop, rename or retype a column only one release after the code that used it is gone
+  (expand, then contract). Do the same for anything else the previous release reads or writes.
+- Keep each migration to a few seconds. A backfill or an index on a large table needs its own
+  plan, because a deploy that is still migrating after 90 seconds is rolled back.
+- Never edit a merged migration (specs/21 section 1).
+
 ### Android releases
 
 The app is distributed as an APK from `https://download.khandanirishta.app` (the R2 bucket

@@ -462,6 +462,36 @@ mod tests {
         assert_eq!(close_code_of(&mut client).await, close_code::TOO_LARGE);
     }
 
+    /// A frame whose header announces more than the transport allows is refused at once, before
+    /// authentication, without waiting for or buffering its payload (19 section 4.4).
+    #[sqlx::test]
+    async fn an_oversized_frame_is_refused_from_its_header(db: PgPool) {
+        use tokio::io::AsyncWriteExt;
+
+        let app = TestApp::new(db).await;
+        let address = app.serve().await;
+        let mut client = connect(address).await;
+
+        // A masked text frame announcing 1 MiB, of which only the first KiB is sent.
+        let mut frame = vec![0x81, 0x80 | 127];
+        frame.extend_from_slice(&(1_u64 << 20).to_be_bytes());
+        frame.extend_from_slice(&[1, 2, 3, 4]);
+        frame.extend(std::iter::repeat_n(b'x', 1024));
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = client.get_mut() else {
+            panic!("test connections are plain TCP");
+        };
+        tcp.write_all(&frame).await.unwrap();
+
+        // Without a frame limit the server would wait for the rest until the 10 s auth timeout.
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(3), client.next())
+            .await
+            .expect("the server hangs up without waiting for the payload");
+        assert!(
+            !matches!(answer, Some(Ok(WsMessage::Text(_)))),
+            "{answer:?}"
+        );
+    }
+
     #[sqlx::test]
     async fn presence_and_typing_flow_only_inside_an_active_connection(db: PgPool) {
         let app = TestApp::new(db).await;

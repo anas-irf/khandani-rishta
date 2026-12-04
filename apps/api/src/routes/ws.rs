@@ -44,7 +44,10 @@ async fn upgrade(
         }
     }
     // Frames above 4 KiB close with 1009; the transport limit is set a little higher so the
-    // session loop can answer with that code itself.
+    // session loop can answer with that code itself. The frame limit matters as much as the
+    // message limit: without it a single frame is read whole, up to 16 MiB, before the message
+    // check, and the first frame arrives before the token is checked (19 section 4.4).
     ws.max_message_size(MAX_CLIENT_FRAME * 4)
+        .max_frame_size(MAX_CLIENT_FRAME * 4)
         .on_upgrade(move |socket| crate::realtime::ws::run(state, socket))
 }

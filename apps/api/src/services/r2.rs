@@ -43,14 +43,28 @@ pub struct ObjectMeta {
     pub last_modified: Option<OffsetDateTime>,
 }
 
+/// What [`ObjectStore::get`] found under a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    /// The whole object.
+    Bytes(Vec<u8>),
+    /// Nothing is stored under the key.
+    Missing,
+    /// The object is larger than the caller's limit, so it was not read (08 section 5.3).
+    /// `size` is its declared length, or the bytes seen before giving up when none was declared.
+    TooLarge { size: u64 },
+}
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     /// False when storage is not configured; upload endpoints then answer 503.
     fn is_available(&self) -> bool;
+    /// An upload URL for exactly `content_length` bytes of `content_type` (08 section 5.2).
     async fn presign_put(
         &self,
         key: &str,
         content_type: &str,
+        content_length: u64,
         expires_in: Duration,
     ) -> Result<PresignedPut, ServiceError>;
     async fn presign_get(&self, key: &str, expires_in: Duration) -> Result<String, ServiceError>;
@@ -59,8 +73,9 @@ pub trait ObjectStore: Send + Sync {
     async fn presign_photo(&self, key: &str) -> Result<String, ServiceError>;
     /// `Ok(None)` when the object does not exist.
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, ServiceError>;
-    /// `Ok(None)` when the object does not exist.
-    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ServiceError>;
+    /// Reads an object of at most `max_bytes` into memory. A larger one is not read further, so
+    /// whatever a client managed to store can never take more memory than the caller allows.
+    async fn get(&self, key: &str, max_bytes: u64) -> Result<Fetched, ServiceError>;
     async fn put(&self, key: &str, bytes: Vec<u8>, content_type: &str) -> Result<(), ServiceError>;
     /// Like [`ObjectStore::put`], and stores a `Cache-Control` header with the object (the
     /// photo variants use `private, max-age=3600`, 08 section 5.3 step 10). A store that cannot
@@ -142,14 +157,21 @@ impl ObjectStore for R2Store {
         &self,
         key: &str,
         content_type: &str,
+        content_length: u64,
         expires_in: Duration,
     ) -> Result<PresignedPut, ServiceError> {
+        let content_length = i64::try_from(content_length)
+            .map_err(|_| ServiceError::Permanent("presign put: length out of range".to_owned()))?;
+        // `Content-Length` becomes a signed header, so R2 refuses a body of any other length.
+        // Clients must not be told to send it: browsers refuse to set it and both clients send
+        // it from the body anyway.
         let request = self
             .client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
             .content_type(content_type)
+            .content_length(content_length)
             .presigned(presigning(expires_in)?)
             .await
             .map_err(|error| s3_error("presign put", error))?;
@@ -222,7 +244,7 @@ impl ObjectStore for R2Store {
         }
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+    async fn get(&self, key: &str, max_bytes: u64) -> Result<Fetched, ServiceError> {
         match self
             .client
             .get_object()
@@ -232,19 +254,39 @@ impl ObjectStore for R2Store {
             .await
         {
             Ok(output) => {
-                let bytes = output
-                    .body
-                    .collect()
+                let declared = output
+                    .content_length()
+                    .and_then(|length| u64::try_from(length).ok());
+                if let Some(size) = declared
+                    && size > max_bytes
+                {
+                    return Ok(Fetched::TooLarge { size });
+                }
+                // Chunk by chunk, so a body longer than it claimed stops at the limit too.
+                let capacity = declared.unwrap_or_default().min(max_bytes);
+                let mut bytes = Vec::with_capacity(usize::try_from(capacity).unwrap_or_default());
+                let mut body = output.body;
+                while let Some(chunk) = body
+                    .try_next()
                     .await
-                    .map_err(|error| s3_error("read object", error))?;
-                Ok(Some(bytes.into_bytes().to_vec()))
+                    .map_err(|error| s3_error("read object", error))?
+                {
+                    let seen = (bytes.len() + chunk.len()) as u64;
+                    if seen > max_bytes {
+                        return Ok(Fetched::TooLarge {
+                            size: declared.unwrap_or(seen),
+                        });
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(Fetched::Bytes(bytes))
             }
             Err(error)
                 if error.as_service_error().is_some_and(
                     aws_sdk_s3::operation::get_object::GetObjectError::is_no_such_key,
                 ) =>
             {
-                Ok(None)
+                Ok(Fetched::Missing)
             }
             Err(error) => Err(s3_error(
                 "get object",
@@ -364,6 +406,7 @@ impl ObjectStore for DisabledStore {
         &self,
         _: &str,
         _: &str,
+        _: u64,
         _: Duration,
     ) -> Result<PresignedPut, ServiceError> {
         Err(ServiceError::Disabled)
@@ -381,7 +424,7 @@ impl ObjectStore for DisabledStore {
         Err(ServiceError::Disabled)
     }
 
-    async fn get(&self, _: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+    async fn get(&self, _: &str, _: u64) -> Result<Fetched, ServiceError> {
         Err(ServiceError::Disabled)
     }
 
@@ -459,11 +502,12 @@ impl ObjectStore for MemoryStore {
         &self,
         key: &str,
         content_type: &str,
+        content_length: u64,
         expires_in: Duration,
     ) -> Result<PresignedPut, ServiceError> {
         Ok(PresignedPut {
             url: format!(
-                "https://storage.test/{key}?op=put&expires={}",
+                "https://storage.test/{key}?op=put&length={content_length}&expires={}",
                 expires_in.as_secs()
             ),
             headers: vec![("Content-Type".to_owned(), content_type.to_owned())],
@@ -497,12 +541,17 @@ impl ObjectStore for MemoryStore {
         }))
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, ServiceError> {
-        Ok(self
-            .objects
-            .lock()
-            .ok()
-            .and_then(|objects| objects.get(key).map(|object| object.bytes.clone())))
+    async fn get(&self, key: &str, max_bytes: u64) -> Result<Fetched, ServiceError> {
+        let Ok(objects) = self.objects.lock() else {
+            return Ok(Fetched::Missing);
+        };
+        Ok(match objects.get(key) {
+            None => Fetched::Missing,
+            Some(object) if object.bytes.len() as u64 > max_bytes => Fetched::TooLarge {
+                size: object.bytes.len() as u64,
+            },
+            Some(object) => Fetched::Bytes(object.bytes.clone()),
+        })
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>, content_type: &str) -> Result<(), ServiceError> {
@@ -571,7 +620,15 @@ mod tests {
 
         let head = store.head("photos/a/1.jpg").await.unwrap().unwrap();
         assert_eq!(head.size, 3);
-        assert_eq!(store.get("missing").await.unwrap(), None);
+        assert_eq!(store.get("missing", 10).await.unwrap(), Fetched::Missing);
+        assert_eq!(
+            store.get("photos/a/1.jpg", 3).await.unwrap(),
+            Fetched::Bytes(vec![1, 2, 3])
+        );
+        assert_eq!(
+            store.get("photos/a/1.jpg", 2).await.unwrap(),
+            Fetched::TooLarge { size: 3 }
+        );
         assert_eq!(store.list("photos/").await.unwrap().len(), 2);
         assert_eq!(store.delete_prefix("photos/a/").await.unwrap(), 2);
         assert_eq!(store.keys(), vec!["tmp/x".to_owned()]);
@@ -586,7 +643,12 @@ mod tests {
             secret_access_key: "secret".to_owned(),
         });
         let upload = store
-            .presign_put("tmp/photos/p/u", "image/jpeg", Duration::from_secs(600))
+            .presign_put(
+                "tmp/photos/p/u",
+                "image/jpeg",
+                123_456,
+                Duration::from_secs(600),
+            )
             .await
             .unwrap();
         assert!(
@@ -595,6 +657,19 @@ mod tests {
             )
         );
         assert!(upload.url.contains("X-Amz-Expires=600"));
+        // The length is signed, so R2 refuses a body of any other size.
+        assert!(
+            upload
+                .url
+                .contains("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost"),
+            "{}",
+            upload.url
+        );
+        assert_eq!(
+            upload.headers,
+            vec![("Content-Type".to_owned(), "image/jpeg".to_owned())],
+            "clients are not told to set Content-Length, which browsers refuse"
+        );
         let download = store
             .presign_get("photos/p/1/large.jpg", Duration::from_secs(7200))
             .await

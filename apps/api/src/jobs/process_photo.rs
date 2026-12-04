@@ -24,8 +24,10 @@ use crate::domain::options::PhotoRejectionReason;
 use crate::domain::types::{NotificationType, PhotoStatus};
 use crate::jobs::{ClaimedJob, JobOutcome, NewJob, enqueue, payload};
 use crate::notify::notify;
+use crate::routes::photos::MAX_UPLOAD_BYTES;
 use crate::services::ServiceError;
 use crate::services::content_safety::{ImageVerdict, image_verdict, photo_moderation_record};
+use crate::services::r2::Fetched;
 use crate::settings::ReviewMode;
 use crate::state::AppState;
 
@@ -272,10 +274,17 @@ pub async fn run(state: &AppState, job: &ClaimedJob) -> anyhow::Result<JobOutcom
         return Ok(JobOutcome::Skipped("not processing".to_owned()));
     }
 
-    // Step 2: download. A missing object is a failed photo, a storage error is retried.
-    let bytes = match state.storage.get(&pending.upload_key).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return fail(state, &pending, "upload missing").await,
+    // Step 2: download, at most 10 MiB. The upload URL outlives the confirmation, so the object
+    // may have been replaced since its size was checked. A missing or oversized object is a
+    // failed photo, a storage error is retried.
+    let bytes = match state
+        .storage
+        .get(&pending.upload_key, MAX_UPLOAD_BYTES)
+        .await
+    {
+        Ok(Fetched::Bytes(bytes)) => bytes,
+        Ok(Fetched::Missing) => return fail(state, &pending, "upload missing").await,
+        Ok(Fetched::TooLarge { .. }) => return fail(state, &pending, "upload too large").await,
         Err(error) => return transient(state, job, &pending, &error.to_string()).await,
     };
 

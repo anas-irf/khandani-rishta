@@ -9,6 +9,11 @@ release_id="${1:?usage: deploy.sh <release-id>}"
 root=/opt/khandani
 release="${root}/releases/${release_id}"
 ready_url="${READY_URL:-http://127.0.0.1:8080/readyz}"
+# Seconds a release gets to answer /readyz. Start-up connects, migrates and loads reference data,
+# which takes longer when the burstable VM is low on CPU credits.
+ready_timeout="${READY_TIMEOUT:-90}"
+# Seconds to wait for another deploy or rollback to finish before giving up.
+lock_wait="${LOCK_WAIT:-600}"
 keep_releases=5
 
 if [[ ! -x "${release}/khandani-api" ]]; then
@@ -16,16 +21,39 @@ if [[ ! -x "${release}/khandani-api" ]]; then
   exit 1
 fi
 
-previous="$(readlink -e "${root}/current" || true)"
+# One deploy at a time: two would switch `current` under each other's readiness checks.
+exec 9>"${root}/deploy.lock"
+if ! flock -w "${lock_wait}" 9; then
+  echo "Another deploy is still running after ${lock_wait} seconds; nothing was changed" >&2
+  exit 1
+fi
 
+previous="$(readlink -e "${root}/current" || true)"
+if [[ "${previous}" == "${release}" ]]; then
+  # Redeploying the live release: the fallback is the most recently activated other one.
+  previous="$(find "${root}/releases" -mindepth 1 -maxdepth 1 -type d ! -path "${release}" \
+    -printf '%T@ %p\n' | sort -rn | sed -n '1s/^[^ ]* //p')"
+fi
+
+# Installs the release's systemd units, points `current` at it and restarts the API. The units
+# travel with each release, so a rollback also puts back the units its release came with. The
+# backup timer is enabled by hand on the production VM only (see infra/azure/README.md).
+# Every step returns on failure, so a failed activation reaches the rollback below: `set -e`
+# does not apply inside a function that is called from an `if`.
 activate() {
-  ln -sfn "$1" "${root}/current.next"
-  mv -Tf "${root}/current.next" "${root}/current"
-  sudo systemctl restart khandani-api
+  sudo install -m 0644 "$1"/systemd/* /etc/systemd/system/ || return
+  sudo systemctl daemon-reload || return
+  sudo systemctl enable khandani-api >/dev/null 2>&1 || return
+  ln -sfn "$1" "${root}/current.next" || return
+  mv -Tf "${root}/current.next" "${root}/current" || return
+  # The folder's time now records the activation, which is what pruning sorts by.
+  touch "$1" || return
+  sudo systemctl restart khandani-api || return
 }
 
 wait_until_ready() {
-  for _ in $(seq 1 30); do
+  local deadline=$((SECONDS + ready_timeout))
+  while ((SECONDS < deadline)); do
     if curl -fsS --max-time 2 "${ready_url}" >/dev/null 2>&1; then
       return 0
     fi
@@ -34,30 +62,34 @@ wait_until_ready() {
   return 1
 }
 
-# Install the systemd units shipped with the release. The backup timer is enabled
-# by hand on the production VM only (see infra/azure/README.md).
-sudo install -m 0644 "${release}"/systemd/* /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable khandani-api >/dev/null 2>&1
-
-activate "${release}"
-
-if wait_until_ready; then
+if activate "${release}" && wait_until_ready; then
   echo "Release ${release_id} is live"
-  # Keep the newest releases for quick manual rollbacks.
+  # Keep the most recently activated releases for quick manual rollbacks, never the live one.
+  live="$(readlink -e "${root}/current")"
   find "${root}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
     | sort -rn \
     | tail -n +"$((keep_releases + 1))" \
     | cut -d' ' -f2- \
+    | { grep -vxF "${live}" || true; } \
     | xargs -r rm -rf --
   exit 0
 fi
 
-echo "Release ${release_id} failed its readiness check" >&2
+echo "Release ${release_id} did not become ready" >&2
 sudo journalctl -u khandani-api -n 50 --no-pager >&2 || true
 
-if [[ -n "${previous}" && "${previous}" != "${release}" ]]; then
-  echo "Rolling back to ${previous}" >&2
-  activate "${previous}"
+if [[ -z "${previous}" ]]; then
+  echo "There is no other release to roll back to: the API is down" >&2
+  exit 1
+fi
+
+# The previous release starts even if this one already migrated, because the API accepts
+# migrations it doesn't know (docs/ci-cd.md, "Database migrations").
+echo "Rolling back to $(basename "${previous}")" >&2
+if activate "${previous}" && wait_until_ready; then
+  echo "Rolled back: $(basename "${previous}") is live again" >&2
+else
+  echo "Rollback failed: $(basename "${previous}") is not ready either, so the API is down" >&2
+  sudo journalctl -u khandani-api -n 50 --no-pager >&2 || true
 fi
 exit 1

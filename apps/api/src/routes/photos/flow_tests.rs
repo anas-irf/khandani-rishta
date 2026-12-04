@@ -19,7 +19,7 @@ use super::fixtures::{
 };
 use crate::domain::types::{ProfileStatus, UserStatus};
 use crate::routes::photos::MAX_UPLOAD_BYTES;
-use crate::services::r2::{DisabledStore, ObjectStore};
+use crate::services::r2::{DisabledStore, Fetched, ObjectStore};
 use crate::test_support::TestApp;
 
 fn decoded_size(bytes: &[u8]) -> (u32, u32) {
@@ -51,7 +51,10 @@ async fn an_upload_ticket_names_a_private_key_and_expires_in_ten_minutes(db: PgP
     assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.text);
     let key = ticket.json["upload_key"].as_str().unwrap();
     assert!(key.starts_with(&format!("tmp/photos/{}/", user.profile_id)));
-    assert!(ticket.json["upload_url"].as_str().unwrap().contains(key));
+    let url = ticket.json["upload_url"].as_str().unwrap();
+    assert!(url.contains(key));
+    // The declared size is signed into the URL; clients are not told to send it themselves.
+    assert!(url.contains("length=1234"), "{url}");
     assert_eq!(
         ticket.json["headers"],
         json!({ "Content-Type": "image/png" })
@@ -224,12 +227,9 @@ async fn a_real_jpeg_becomes_five_variants_and_waits_for_review(db: PgPool) {
         ("blur_thumb", (320, 320)),
     ] {
         let key = format!("{base}/{name}.jpg");
-        let bytes = app
-            .storage
-            .get(&key)
-            .await
-            .unwrap()
-            .unwrap_or_else(|| panic!("{key} exists"));
+        let Fetched::Bytes(bytes) = app.storage.get(&key, u64::MAX).await.unwrap() else {
+            panic!("{key} exists");
+        };
         assert_eq!(decoded_size(&bytes), size, "{name}");
         assert_eq!(
             app.storage.cache_control(&key).as_deref(),
@@ -265,6 +265,38 @@ async fn a_real_jpeg_becomes_five_variants_and_waits_for_review(db: PgPool) {
         .await;
     assert_eq!(late.status, StatusCode::OK);
     assert_eq!(late.json["status"], "pending_review");
+}
+
+/// The upload URL stays valid after the confirmation, so the object can be replaced before the
+/// job reads it. A replacement over 10 MiB is not read: the photo fails and is not retried, even
+/// when the file would decode (a JPEG ignores bytes after its end marker).
+#[sqlx::test]
+async fn an_upload_replaced_by_a_larger_file_after_confirming_ends_failed(db: PgPool) {
+    let app = TestApp::new(db).await;
+    let user = app.member().await;
+    let created = upload(&app, &user, jpeg(500, 500)).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    let key = upload_key_of(&app, &created.json["id"]).await;
+    let mut replacement = jpeg(500, 500);
+    replacement.resize(usize::try_from(MAX_UPLOAD_BYTES).unwrap() + 1, 0);
+    app.storage
+        .put(&key, replacement, "image/jpeg")
+        .await
+        .unwrap();
+    app.drain_jobs().await;
+
+    let photos = list(&app, &user).await;
+    assert_eq!(photos.len(), 1);
+    assert_eq!(photos[0]["status"], "failed");
+    assert!(
+        app.storage.keys().is_empty(),
+        "the oversized upload is deleted"
+    );
+    assert!(
+        app.queued_jobs("process_photo").await.is_empty(),
+        "no retry"
+    );
 }
 
 #[sqlx::test]

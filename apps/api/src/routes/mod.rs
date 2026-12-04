@@ -10,7 +10,7 @@ pub mod me;
 mod meta;
 mod notifications;
 mod photo_access;
-mod photos;
+pub(crate) mod photos;
 mod profile;
 mod reference;
 mod relations;

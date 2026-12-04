@@ -614,7 +614,11 @@ mod tests {
                 .extension()
                 .is_some_and(|extension| extension == "json")
         );
-        let bytes = app.storage.get(&keys[0]).await.unwrap().unwrap();
+        let crate::services::r2::Fetched::Bytes(bytes) =
+            app.storage.get(&keys[0], u64::MAX).await.unwrap()
+        else {
+            panic!("the export is stored");
+        };
         let text = String::from_utf8(bytes).unwrap();
         let document: Value = serde_json::from_str(&text).unwrap();
 

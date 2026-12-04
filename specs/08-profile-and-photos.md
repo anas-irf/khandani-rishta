@@ -345,7 +345,7 @@ What the API does:
 
 | Endpoint | Server behaviour |
 |---|---|
-| `POST /v1/me/photos/uploads` | Checks the count limit and `size_bytes`. Generates the key `tmp/photos/{profile_id}/{uuid}` and a presigned `PUT` URL valid for 10 minutes that signs the `Content-Type` header. |
+| `POST /v1/me/photos/uploads` | Checks the count limit and `size_bytes`. Generates the key `tmp/photos/{profile_id}/{uuid}` and a presigned `PUT` URL valid for 10 minutes that signs the `Content-Type` and `Content-Length` headers, so R2 refuses a body of any other length. `Content-Length` is not in the returned `headers`: browsers and OkHttp set it from the body. |
 | `POST /v1/me/photos` | Checks that `upload_key` starts with `tmp/photos/{caller's profile_id}/`. Sends a `HEAD` request to R2: the object must exist (`not_found` otherwise) and be at most 10 MB (otherwise the object is deleted and the answer is `payload_too_large`). Checks the count limit again. If a `profile_photos` row with this `upload_key` already exists, returns it. Otherwise inserts the row with `status = 'processing'` and enqueues `process_photo` with the payload `{ "photo_id": "<uuid>" }`. |
 
 ### 5.3 The `process_photo` job
@@ -355,7 +355,7 @@ Runs in the API process as a background job (19 section 2). CPU-heavy work runs 
 | # | Step | Detail | On failure |
 |---|---|---|---|
 | 1 | Load | Read the `profile_photos` row. If its status is not `processing`, stop (the job already ran). | |
-| 2 | Download | `GET` the object at `upload_key` into memory. | Retry the job (transient). |
+| 2 | Download | `GET` the object at `upload_key` into memory, reading at most 10 MB: an object whose declared length or body is larger is not read further. The upload URL stays valid after the confirmation, so the object can differ from the one checked then. | Larger than 10 MB: status `failed`. Any other error: retry the job (transient). |
 | 3 | Identify | Detect the format from the first bytes: JPEG, PNG or WebP. | Any other content: status `failed`. |
 | 4 | Read dimensions | Read width and height from the header without decoding (`ImageReader::into_dimensions`). Reject when either side is under 400, either side is over 8,000, or width times height is over 25,000,000. | Status `failed`. |
 | 5 | Decode | Decode with the `image` crate, with `Limits` set to `max_image_width = 8000`, `max_image_height = 8000`, `max_alloc = 128 MiB`. | Status `failed`. |

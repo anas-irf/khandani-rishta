@@ -98,9 +98,11 @@ async fn create_upload(
     ApiJson(body): ApiJson<VerificationUploadRequest>,
 ) -> ApiResult<Json<UploadTicket>> {
     require_not_closed(account.profile_status)?;
-    validate_upload(&body.content_type, body.size_bytes)?;
+    let size_bytes = validate_upload(&body.content_type, body.size_bytes)?;
     let key = format!("verification/{}/{}", account.profile_id, Uuid::now_v7());
-    Ok(Json(issue_upload(&state, key, &body.content_type).await?))
+    Ok(Json(
+        issue_upload(&state, key, &body.content_type, size_bytes).await?,
+    ))
 }
 
 fn require_not_closed(status: ProfileStatus) -> ApiResult<()> {

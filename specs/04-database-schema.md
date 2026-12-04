@@ -42,6 +42,9 @@ This document is the single source of truth for table names, column names and al
 | `0010_system.sql` | Section 11 tables |
 | `0011_seed_reference_data.sql` | Seed rows from [05-reference-data.md](05-reference-data.md), except countries, regions and cities |
 | `0012_seed_geography.sql` | Countries, regions and cities (generated file, see 05 section 12) |
+| `0013_seed_app_settings.sql` | Defaults of the operational settings ([03-domain-model.md](03-domain-model.md) section 7) |
+| `0014_set_support_email.sql` | Replaces the placeholder support address once the domain was decided ([02-decisions-and-feasibility.md](02-decisions-and-feasibility.md) Q-11) |
+| `0015_job_indexes.sql` | Indexes on `jobs` for the scheduler, the retention deletes and the email budget (section 11) |
 
 ## 2. Helpers
 
@@ -1198,6 +1201,16 @@ CREATE TABLE jobs (
 );
 CREATE INDEX jobs_claim_idx ON jobs (run_at) WHERE status = 'queued';
 CREATE UNIQUE INDEX jobs_dedupe_idx ON jobs (kind, dedupe_key) WHERE status = 'queued' AND dedupe_key IS NOT NULL;
+
+-- Added by 0015_job_indexes.sql.
+-- Jobs with a key in any status (jobs_dedupe_idx holds only queued ones): the scheduler's
+-- "already ran" check (19 section 3.2) and the superseded check (19 section 1.5).
+CREATE INDEX jobs_key_idx ON jobs (kind, dedupe_key) WHERE dedupe_key IS NOT NULL;
+-- Finished jobs, for the retention deletes (section 12).
+CREATE INDEX jobs_finished_idx ON jobs (status, finished_at) WHERE status IN ('succeeded', 'dead');
+-- Emails actually sent, for the daily email budget (14 section 5.2): at most about 95 a day.
+CREATE INDEX jobs_emails_sent_idx ON jobs (finished_at)
+    WHERE kind = 'send_email' AND status = 'succeeded' AND last_error IS NULL;
 
 -- Clerk webhook deliveries already handled (idempotency).
 CREATE TABLE webhook_events (

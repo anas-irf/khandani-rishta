@@ -325,7 +325,7 @@ The date of birth is locked after onboarding, so the member cannot fix a wrong o
 | Topic | Rule |
 |---|---|
 | Location | The private media bucket of the environment, keys `verification/{profile_id}/{uuid}` |
-| Upload | Presigned `PUT`, valid 10 minutes, bound to the declared content type |
+| Upload | Presigned `PUT`, valid 10 minutes, bound to the declared content type and size |
 | Who can read | Nobody through member APIs, not even the owner after upload. Moderators receive presigned `GET` URLs valid for 10 minutes from `GET /v1/admin/verifications/{request_id}` only. |
 | Processing | None. The images are not re-encoded, not resized and not sent to any third-party service. |
 | Not confirmed uploads | Objects under `verification/` not referenced by any request are deleted by `cleanup_uploads` after 24 hours |

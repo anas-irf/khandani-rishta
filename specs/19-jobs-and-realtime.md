@@ -466,6 +466,7 @@ Every frame is an object with a `type` string. Server frames carry their payload
 | Limit | Value | On breach |
 |---|---|---|
 | Client frame size | 4 KiB | Close 1009 |
+| Client frame size at the transport | 16 KiB, before authentication too | The connection is dropped as soon as the frame header announces more, without reading the payload or sending a close code |
 | Server frame size | 32 KiB | Never exceeded by design |
 | Client frames | 30 per 10 seconds | Close 4429 |
 | Malformed JSON or unknown `type` from the client | 3 per connection | Close 4400 |

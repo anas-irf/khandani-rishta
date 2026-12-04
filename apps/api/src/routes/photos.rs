@@ -67,8 +67,8 @@ pub struct UploadTicket {
 }
 
 /// Checks a declared content type and size: `validation_failed` for an unknown type or a size
-/// that is not positive, `payload_too_large` over 10 MiB.
-pub fn validate_upload(content_type: &str, size_bytes: i64) -> ApiResult<()> {
+/// that is not positive, `payload_too_large` over 10 MiB. Returns the size in bytes.
+pub fn validate_upload(content_type: &str, size_bytes: i64) -> ApiResult<u64> {
     let mut errors = crate::error::FieldErrors::new();
     if !ALLOWED_CONTENT_TYPES.contains(&content_type) {
         errors.add("content_type", FieldCode::Invalid);
@@ -83,21 +83,23 @@ pub fn validate_upload(content_type: &str, size_bytes: i64) -> ApiResult<()> {
             max_bytes: MAX_UPLOAD_BYTES,
         });
     }
-    Ok(())
+    Ok(size)
 }
 
-/// Presigns the upload of `key`. `503` when storage is not configured or failing.
+/// Presigns the upload of `key` for exactly `size_bytes` bytes. `503` when storage is not
+/// configured or failing.
 pub async fn issue_upload(
     state: &AppState,
     key: String,
     content_type: &str,
+    size_bytes: u64,
 ) -> ApiResult<UploadTicket> {
     if !state.storage.is_available() {
         return Err(ApiError::ServiceUnavailable);
     }
     let presigned = state
         .storage
-        .presign_put(&key, content_type, UPLOAD_TTL)
+        .presign_put(&key, content_type, size_bytes, UPLOAD_TTL)
         .await?;
     Ok(UploadTicket {
         upload_key: key,
@@ -141,7 +143,7 @@ async fn create_upload(
     account: Open,
     ApiJson(body): ApiJson<UploadRequest>,
 ) -> ApiResult<Json<UploadTicket>> {
-    validate_upload(&body.content_type, body.size_bytes)?;
+    let size_bytes = validate_upload(&body.content_type, body.size_bytes)?;
     if !state.storage.is_available() {
         return Err(ApiError::ServiceUnavailable);
     }
@@ -151,7 +153,9 @@ async fn create_upload(
         return Err(ApiError::limit(PHOTOS_LIMIT, used));
     }
     let key = format!("tmp/photos/{}/{}", account.profile_id, Uuid::now_v7());
-    Ok(Json(issue_upload(&state, key, &body.content_type).await?))
+    Ok(Json(
+        issue_upload(&state, key, &body.content_type, size_bytes).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
